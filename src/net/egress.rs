@@ -271,6 +271,86 @@ pub(super) fn windows_vpn_route() -> Option<u32> {
     windows_ipv4_route([1, 1, 1, 1].into()).filter(|&index| is_non_overlay_vpn_iface(index))
 }
 
+/// Detects Linux TUN/TAP/WireGuard VPN interfaces by name prefix and sysfs
+/// attributes (`tun_flags`, `type == 65534` / `ARPHRD_NONE`, and `DEVTYPE=wireguard`)
+/// so non-standard names such as `Meta`, `throne-tun`, `singbox`, and `mihomo`
+/// are recognized (#75, #94).
+#[cfg(any(target_os = "linux", test))]
+fn is_linux_vpn_iface_in(sys_net_root: &std::path::Path, if_name: &str) -> bool {
+    if if_name.is_empty() {
+        return false;
+    }
+    if if_name.starts_with("tun")
+        || if_name.starts_with("tap")
+        || if_name.starts_with("wg")
+        || if_name.starts_with("ppp")
+        || if_name.starts_with("utun")
+    {
+        return true;
+    }
+    if if_name == "." || if_name == ".." || if_name.contains('/') || if_name.contains('\\') {
+        return false;
+    }
+    let iface_dir = sys_net_root.join(if_name);
+    if iface_dir.join("tun_flags").exists() {
+        return true;
+    }
+    // ARPHRD_NONE (65534) is assigned to layer-3 TUN and WireGuard devices.
+    if std::fs::read_to_string(iface_dir.join("type"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        == Some(65534)
+    {
+        return true;
+    }
+    if std::fs::read_to_string(iface_dir.join("uevent"))
+        .ok()
+        .is_some_and(|text| {
+            text.lines()
+                .any(|line| line.trim().eq_ignore_ascii_case("DEVTYPE=wireguard"))
+        })
+    {
+        return true;
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn is_linux_vpn_iface(if_name: &str) -> bool {
+    is_linux_vpn_iface_in(std::path::Path::new("/sys/class/net"), if_name)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn resolve_linux_egress(
+    route_if_index: u32,
+    route_gateway: Option<String>,
+    route_is_vpn: bool,
+    phys_gw: Option<(u32, String)>,
+) -> Option<Egress> {
+    if route_is_vpn {
+        if let Some((phys, gw)) = phys_gw {
+            return Some(Egress {
+                if_index: phys,
+                gateway: Some(gw),
+                vpn_active: true,
+            });
+        }
+    }
+    if route_if_index > 0 {
+        let gateway = route_gateway.or_else(|| phys_gw.map(|(_, g)| g));
+        return Some(Egress {
+            if_index: route_if_index,
+            gateway,
+            vpn_active: route_is_vpn,
+        });
+    }
+    phys_gw.map(|(phys, gw)| Egress {
+        if_index: phys,
+        gateway: Some(gw),
+        vpn_active: false,
+    })
+}
+
 /// Physical default route (skips VPN adapters). Used for pinning Xbox-DNS /32 routes.
 #[cfg(not(target_os = "macos"))]
 pub fn detect_physical() -> Option<(u32, String)> {
@@ -419,12 +499,7 @@ pub fn detect_physical() -> Option<(u32, String)> {
                             gateway = parts[i + 1];
                         }
                     }
-                    if !if_name.is_empty()
-                        && !if_name.starts_with("tun")
-                        && !if_name.starts_with("tap")
-                        && !if_name.starts_with("wg")
-                        && !if_name.starts_with("ppp")
-                    {
+                    if !if_name.is_empty() && !is_linux_vpn_iface(if_name) {
                         let idx = unsafe {
                             let c_name = std::ffi::CString::new(if_name).ok()?;
                             libc::if_nametoindex(c_name.as_ptr())
@@ -530,37 +605,17 @@ pub fn detect() -> Option<Egress> {
                     }
                 }
                 if !if_name.is_empty() {
-                    let vpn = if_name.starts_with("tun")
-                        || if_name.starts_with("tap")
-                        || if_name.starts_with("wg")
-                        || if_name.starts_with("ppp");
-                    let idx = unsafe {
-                        let c_name = std::ffi::CString::new(if_name.as_str()).ok()?;
-                        libc::if_nametoindex(c_name.as_ptr())
-                    };
-                    if idx > 0 {
-                        let gw = if !gateway.is_empty() {
-                            Some(gateway)
-                        } else {
-                            phys_gw.as_ref().map(|(_, g)| g.clone())
-                        };
-                        return Some(Egress {
-                            if_index: idx,
-                            gateway: gw,
-                            vpn_active: vpn,
-                        });
-                    }
+                    let vpn = is_linux_vpn_iface(&if_name);
+                    let idx = std::ffi::CString::new(if_name.as_str())
+                        .ok()
+                        .map(|c_name| unsafe { libc::if_nametoindex(c_name.as_ptr()) })
+                        .unwrap_or(0);
+                    let gw = (!gateway.is_empty()).then_some(gateway);
+                    return resolve_linux_egress(idx, gw, vpn, phys_gw);
                 }
             }
         }
-        if let Some((phys, gw)) = phys_gw {
-            return Some(Egress {
-                if_index: phys,
-                gateway: Some(gw),
-                vpn_active: false,
-            });
-        }
-        None
+        resolve_linux_egress(0, None, false, phys_gw)
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
@@ -626,5 +681,81 @@ mod tests {
             pick_physical_route(&adapters, &routes),
             Some((8, "192.168.1.1".into()))
         );
+    }
+
+    #[test]
+    fn linux_vpn_detection_recognizes_tun_flags_arphrd_none_and_wireguard_uevent() {
+        let sys_net = tempfile::tempdir().unwrap();
+        let make = |name: &str, files: &[(&str, &str)]| {
+            let dir = sys_net.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            for (file, body) in files {
+                std::fs::write(dir.join(file), body).unwrap();
+            }
+        };
+
+        make("Meta", &[("tun_flags", "0x1001\n"), ("type", "65534\n")]);
+        make("throne-tun", &[("tun_flags", "0x1001\n")]);
+        make("singbox", &[("type", "65534\n")]);
+        make(
+            "mihomo",
+            &[("tun_flags", "0x1001\n"), ("uevent", "INTERFACE=mihomo\n")],
+        );
+        make(
+            "amnezia0",
+            &[
+                ("type", "1\n"),
+                ("uevent", "DEVTYPE=wireguard\nINTERFACE=amnezia0\n"),
+            ],
+        );
+        make("ens18", &[("type", "1\n"), ("uevent", "INTERFACE=ens18\n")]);
+        make(
+            "agtest0",
+            &[("type", "1\n"), ("uevent", "INTERFACE=agtest0\n")],
+        );
+
+        for vpn in [
+            "Meta",
+            "throne-tun",
+            "singbox",
+            "mihomo",
+            "amnezia0",
+            "tun0",
+            "tap0",
+            "wg0",
+            "ppp0",
+            "utun4",
+        ] {
+            assert!(is_linux_vpn_iface_in(sys_net.path(), vpn), "{vpn}");
+        }
+        for physical in ["ens18", "agtest0", "wlan0", "", "..", "Meta/.."] {
+            assert!(
+                !is_linux_vpn_iface_in(sys_net.path(), physical),
+                "{physical}"
+            );
+        }
+    }
+
+    #[test]
+    fn linux_egress_prefers_physical_route_when_tun_vpn_owns_default_route() {
+        // Clash Meta / Throne TUN owns 8.8.8.8 while ens18 (index 2) has physical gateway.
+        let egress = resolve_linux_egress(9, None, true, Some((2, "192.168.1.1".into()))).unwrap();
+        assert_eq!(egress.if_index, 2);
+        assert_eq!(egress.gateway.as_deref(), Some("192.168.1.1"));
+        assert!(egress.vpn_active);
+
+        // TUN owns default route with no separate physical default route.
+        let tun_only = resolve_linux_egress(9, None, true, None).unwrap();
+        assert_eq!(tun_only.if_index, 9);
+        assert_eq!(tun_only.gateway, None);
+        assert!(tun_only.vpn_active);
+
+        // Normal non-VPN interface (e.g. ens18 or dummy agtest0 in Linux runtime test).
+        let direct =
+            resolve_linux_egress(5, Some("10.0.0.1".into()), false, Some((5, "10.0.0.1".into())))
+                .unwrap();
+        assert_eq!(direct.if_index, 5);
+        assert_eq!(direct.gateway.as_deref(), Some("10.0.0.1"));
+        assert!(!direct.vpn_active);
     }
 }

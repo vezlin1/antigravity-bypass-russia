@@ -86,12 +86,20 @@ fn user_root() -> PathBuf {
     base.join("AntigravityBypass").join("network")
 }
 
+fn is_forwarder_process() -> bool {
+    crate::system::env::args().any(|arg| arg == crate::system::service::FORWARDER_FLAG)
+}
+
 fn user_log_roots() -> Vec<PathBuf> {
-    if crate::system::env::args().any(|arg| arg == crate::system::service::FORWARDER_FLAG) {
-        return context().map(|c| c.log_roots).unwrap_or_default();
+    if is_forwarder_process() {
+        return context()
+            .map(|c| c.log_roots.into_iter().filter(|p| p.is_absolute()).collect())
+            .unwrap_or_default();
     }
     #[cfg(windows)]
-    let base = std::env::var_os("APPDATA").map(PathBuf::from);
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
     #[cfg(not(windows))]
     let base = Some(
         crate::system::env::expand_env_vars("~").join(if cfg!(target_os = "macos") {
@@ -99,29 +107,49 @@ fn user_log_roots() -> Vec<PathBuf> {
         } else {
             ".config"
         }),
-    );
+    )
+    .filter(|p| p.is_absolute());
     base.into_iter()
         .flat_map(|base| {
             ["Antigravity", "Antigravity IDE", "Google Antigravity"]
                 .map(|product| base.join(product).join("logs"))
         })
-        .chain(std::iter::once(cli_log_root()))
+        .chain(cli_log_root())
+        .filter(|p| p.is_absolute())
         .collect()
 }
 
 /// Antigravity CLI writes `cli-*.log` here, including region errors such as
 /// `FAILED_PRECONDITION … User location is not supported` (#50, #52).
-fn cli_log_root() -> PathBuf {
+fn cli_log_root_from_home(home: PathBuf) -> Option<PathBuf> {
+    if !home.is_absolute() {
+        return None;
+    }
+    let text = home.to_string_lossy();
+    if text == "~" || text.starts_with("~/") || text.contains("%USERPROFILE%") {
+        return None;
+    }
+    let root = home.join(".gemini").join("antigravity-cli").join("log");
+    root.is_absolute().then_some(root)
+}
+
+fn cli_log_root() -> Option<PathBuf> {
+    if is_forwarder_process() {
+        return None;
+    }
     #[cfg(windows)]
     let home = crate::system::env::expand_env_vars("%USERPROFILE%");
     #[cfg(not(windows))]
     let home = crate::system::env::expand_env_vars("~");
-    home.join(".gemini").join("antigravity-cli").join("log")
+    cli_log_root_from_home(home)
 }
 
 /// Configurations saved before the CLI log root existed list exactly the old
 /// stock roots: extend those, keep any list the user changed.
 fn upgrade_log_roots(roots: &mut Vec<PathBuf>, stock: &[PathBuf], added: &Path) {
+    if !added.is_absolute() {
+        return;
+    }
     let legacy: Vec<_> = stock.iter().filter(|root| *root != added).collect();
     if !roots.iter().any(|root| root == added)
         && roots.len() == legacy.len()
@@ -145,7 +173,7 @@ fn context() -> Option<Context> {
 }
 
 pub fn directory() -> PathBuf {
-    if crate::system::env::args().any(|arg| arg == crate::system::service::FORWARDER_FLAG) {
+    if is_forwarder_process() {
         if let Some(c) = context() {
             if c.directory.is_absolute() {
                 return c.directory;
@@ -270,8 +298,24 @@ fn without_dev_marker(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
 // Old network.json files contain the previous defaults explicitly. Upgrade only
 // those exact bootstrap lists; custom endpoints/address lists remain user-owned.
 fn upgrade_builtin_defaults(config: &mut Config) {
+    let forwarder = is_forwarder_process();
     let defaults = Config::default();
-    upgrade_log_roots(&mut config.log_roots, &defaults.log_roots, &cli_log_root());
+    upgrade_builtin_defaults_with(config, &defaults, forwarder, cli_log_root().as_deref());
+}
+
+fn upgrade_builtin_defaults_with(
+    config: &mut Config,
+    defaults: &Config,
+    forwarder: bool,
+    cli_root: Option<&Path>,
+) {
+    // Elevated systemd/launchd/SYSTEM workers run without the initiating user's
+    // HOME/SUDO_UID; never mutate user log_roots in forwarder mode (#73, #75, #94, #103).
+    if !forwarder {
+        if let Some(cli) = cli_root {
+            upgrade_log_roots(&mut config.log_roots, &defaults.log_roots, cli);
+        }
+    }
     let current = &defaults.doh[0].bootstrap;
     let legacy: Vec<Vec<IpAddr>> = [
         &["192.144.59.14", "186.246.49.127"][..],
@@ -299,7 +343,7 @@ fn upgrade_builtin_defaults(config: &mut Config) {
             && config.disabled_providers.is_empty()
             && config.provider_order.is_empty()
         {
-            config.doh = defaults.doh;
+            config.doh = defaults.doh.clone();
         }
         config.provider_defaults_version = defaults.provider_defaults_version;
     }
@@ -612,6 +656,17 @@ mod tests {
         assert_eq!(config.doh[0].bootstrap.len(), 4);
     }
 
+    fn abs_path(unix_like: &str) -> PathBuf {
+        #[cfg(windows)]
+        {
+            PathBuf::from(format!("C:{}", unix_like.replace('/', "\\")))
+        }
+        #[cfg(not(windows))]
+        {
+            PathBuf::from(unix_like)
+        }
+    }
+
     #[test]
     fn stock_log_roots_gain_the_cli_log_directory_and_custom_lists_are_kept() {
         let stock: Vec<PathBuf> = [
@@ -619,17 +674,17 @@ mod tests {
             "/a/Antigravity IDE/logs",
             "/h/cli/log",
         ]
-        .map(PathBuf::from)
+        .map(abs_path)
         .into();
-        let cli = PathBuf::from("/h/cli/log");
+        let cli = abs_path("/h/cli/log");
         let mut old = stock[..2].to_vec();
         upgrade_log_roots(&mut old, &stock, &cli);
         assert_eq!(old, stock);
         upgrade_log_roots(&mut old, &stock, &cli);
         assert_eq!(old, stock, "already upgraded lists are unchanged");
-        let mut custom = vec![PathBuf::from("/custom/logs")];
+        let mut custom = vec![abs_path("/custom/logs")];
         upgrade_log_roots(&mut custom, &stock, &cli);
-        assert_eq!(custom, vec![PathBuf::from("/custom/logs")]);
+        assert_eq!(custom, vec![abs_path("/custom/logs")]);
         let mut empty = Vec::new();
         upgrade_log_roots(&mut empty, &stock, &cli);
         assert!(empty.is_empty(), "an explicitly empty list stays empty");
@@ -640,6 +695,93 @@ mod tests {
                 && root
                     .parent()
                     .is_some_and(|p| p.ends_with("antigravity-cli"))));
+    }
+
+    #[test]
+    fn upgrade_log_roots_and_cli_log_root_never_add_relative_or_unexpanded_paths() {
+        assert_eq!(cli_log_root_from_home(PathBuf::from("~")), None);
+        assert_eq!(cli_log_root_from_home(PathBuf::from("~/subdir")), None);
+        assert_eq!(
+            cli_log_root_from_home(PathBuf::from("%USERPROFILE%")),
+            None
+        );
+        assert_eq!(cli_log_root_from_home(PathBuf::from("relative")), None);
+
+        let home = abs_path("/home/alice");
+        assert_eq!(
+            cli_log_root_from_home(home.clone()),
+            Some(home.join(".gemini").join("antigravity-cli").join("log"))
+        );
+
+        let user_roots = vec![
+            abs_path("/home/alice/.config/Antigravity/logs"),
+            abs_path("/home/alice/.config/Antigravity IDE/logs"),
+            abs_path("/home/alice/.config/Google Antigravity/logs"),
+            abs_path("/home/alice/.gemini/antigravity-cli/log"),
+        ];
+        // Simulates systemd running without HOME/SUDO_UID: stock has the 4 user
+        // roots from network-user.json while an unexpanded `~` path is passed as added.
+        let mut roots = user_roots.clone();
+        upgrade_log_roots(
+            &mut roots,
+            &user_roots,
+            Path::new("~/.gemini/antigravity-cli/log"),
+        );
+        assert_eq!(roots, user_roots);
+        upgrade_log_roots(
+            &mut roots,
+            &user_roots,
+            Path::new("%USERPROFILE%\\.gemini\\antigravity-cli\\log"),
+        );
+        assert_eq!(roots, user_roots);
+    }
+
+    #[test]
+    fn forwarder_upgrade_skips_log_roots_and_validates_without_home_or_sudo_uid() {
+        let user_roots = vec![
+            abs_path("/home/alice/.config/Antigravity/logs"),
+            abs_path("/home/alice/.config/Antigravity IDE/logs"),
+            abs_path("/home/alice/.config/Google Antigravity/logs"),
+            abs_path("/home/alice/.gemini/antigravity-cli/log"),
+        ];
+        let defaults = Config {
+            log_roots: user_roots.clone(),
+            ..Config::default()
+        };
+        let mut config = Config {
+            log_roots: user_roots.clone(),
+            ..Config::default()
+        };
+
+        // Even if a service account has a system profile path or an unexpanded ~ path,
+        // forwarder mode must never touch config.log_roots and validate() must pass.
+        let system_cli = abs_path("/var/root/.gemini/antigravity-cli/log");
+        upgrade_builtin_defaults_with(&mut config, &defaults, true, Some(&system_cli));
+        assert_eq!(config.log_roots, user_roots);
+        assert!(validate(&config).is_ok());
+
+        upgrade_builtin_defaults_with(
+            &mut config,
+            &defaults,
+            true,
+            Some(Path::new("~/.gemini/antigravity-cli/log")),
+        );
+        assert_eq!(config.log_roots, user_roots);
+        assert!(validate(&config).is_ok());
+
+        upgrade_builtin_defaults_with(&mut config, &defaults, true, None);
+        assert_eq!(config.log_roots, user_roots);
+        assert!(validate(&config).is_ok());
+
+        // Non-forwarder with unset HOME (cli_root = None or relative ~) also validates cleanly.
+        upgrade_builtin_defaults_with(
+            &mut config,
+            &defaults,
+            false,
+            Some(Path::new("~/.gemini/antigravity-cli/log")),
+        );
+        assert_eq!(config.log_roots, user_roots);
+        assert!(validate(&config).is_ok());
     }
 
     #[test]

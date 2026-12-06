@@ -724,9 +724,47 @@ fn with_id(mut hit: ResolveHit, query: &[u8]) -> ResolveHit {
     hit
 }
 
+const CONFIG_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(30);
+static LAST_CONFIG_ERROR: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+
+fn should_log_config_error(
+    state: &Mutex<Option<(Instant, String)>>,
+    error: &str,
+    now: Instant,
+    interval: Duration,
+) -> bool {
+    let Ok(mut guard) = state.lock() else {
+        return true;
+    };
+    if let Some((last_at, last_msg)) = guard.as_ref() {
+        if last_msg == error && now.saturating_duration_since(*last_at) < interval {
+            return false;
+        }
+    }
+    *guard = Some((now, error.to_string()));
+    true
+}
+
+fn log_pool_load_error(error: &str) {
+    if should_log_config_error(
+        &LAST_CONFIG_ERROR,
+        error,
+        Instant::now(),
+        CONFIG_ERROR_LOG_INTERVAL,
+    ) {
+        super::relay::log_fatal(&format!("resolver_pool::load_shared: {error}"));
+    }
+}
+
 pub fn resolve_best(query: &[u8], interface: u32) -> Option<ResolveHit> {
     question_name(query)?;
-    let pool = resolver_pool::load_shared().ok()?;
+    let pool = match resolver_pool::load_shared() {
+        Ok(pool) => pool,
+        Err(error) => {
+            log_pool_load_error(&error);
+            return None;
+        }
+    };
     let key = snapshot_key(&pool, query, interface);
     match cached(&key) {
         Lookup::Fresh(hit) => return Some(with_id(hit, query)),
@@ -1502,5 +1540,37 @@ mod tests {
         let refer = [v4(142, 250, 1, 1)];
         let proxy = [v4(45, 155, 204, 190)];
         assert_eq!(classify(&cand, &refer, &proxy), Verdict::Sibling);
+    }
+
+    #[test]
+    fn config_load_error_logging_is_rate_limited_but_reports_new_errors() {
+        let state = Mutex::new(None);
+        let interval = Duration::from_secs(30);
+        let t0 = Instant::now();
+        assert!(should_log_config_error(&state, "bad config", t0, interval));
+        assert!(!should_log_config_error(
+            &state,
+            "bad config",
+            t0 + Duration::from_secs(5),
+            interval,
+        ));
+        assert!(should_log_config_error(
+            &state,
+            "different error",
+            t0 + Duration::from_secs(5),
+            interval,
+        ));
+        assert!(!should_log_config_error(
+            &state,
+            "different error",
+            t0 + Duration::from_secs(10),
+            interval,
+        ));
+        assert!(should_log_config_error(
+            &state,
+            "different error",
+            t0 + Duration::from_secs(36),
+            interval,
+        ));
     }
 }
