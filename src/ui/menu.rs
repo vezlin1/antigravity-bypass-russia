@@ -245,6 +245,15 @@ fn advice_for(cause: &str) -> Option<&'static str> {
             "no such file",
         ]) {
             "проверьте, что папка существует. Если Antigravity установлен в другом месте, укажите путь в пункте 4."
+        } else if has(&[
+            "invalid_section",
+            "секция за пределами файла",
+            "некорректное смещение секции",
+            "некорректная секция",
+            "переполнение секции",
+            "выходит за пределы секции",
+        ]) {
+            "файл Antigravity повреждён или усечён — переустановите Antigravity с официального сайта."
         } else if has(&["не поддерживается", "integrity"]) {
             "эта версия Antigravity пока не поддерживается. Скачайте свежую версию утилиты на странице релизов."
         } else if has(&["dns-провайдер обхода (doh) не ответил"]) {
@@ -311,6 +320,9 @@ mod problem_tests {
             ),
             ("Нет проверенного маршрута для daily", "серверы Google"),
             (crate::net::rank::DOH_UNREACHABLE, "другой сети"),
+            ("Секция за пределами файла", "переустановите Antigravity"),
+            ("Некорректное смещение секции", "переустановите Antigravity"),
+            ("invalid_section", "переустановите Antigravity"),
         ] {
             assert!(advice_for(cause).unwrap().contains(expected), "{cause}");
         }
@@ -554,6 +566,7 @@ impl SetupStatus {
 struct Summary {
     next: Option<&'static str>,
     notes: Vec<String>,
+    model_check_note: bool,
 }
 
 fn stage_titles(stage: SetupStage) -> (&'static str, &'static str) {
@@ -824,8 +837,8 @@ fn apply_connection_and_launch(
 type Verdicts = (&'static str, &'static str, &'static str);
 
 const UNLOCK_VERDICTS: Verdicts = (
-    "Готово — обход включён",
-    "Обход включён, но есть замечания",
+    "Готово — сетевой транспорт настроен",
+    "Сетевой транспорт настроен, но есть замечания",
     "Обход не включён",
 );
 
@@ -851,11 +864,19 @@ fn finish_setup(status: SetupStatus, started: Instant, verdicts: Verdicts, summa
         (SetupStatus::Failed, _) => {
             println!("  Причина и что сделать — в строке с ✗ выше.");
         }
-        (_, next) => println!(
-            "  {} {}",
-            paint(Tone::Accent, "Что дальше:"),
-            next.unwrap_or("перезапустите Antigravity и войдите в аккаунт Google.")
-        ),
+        (_, next) => {
+            println!(
+                "  {} {}",
+                paint(Tone::Accent, "Что дальше:"),
+                next.unwrap_or("перезапустите Antigravity и войдите в аккаунт Google.")
+            );
+            if summary.model_check_note {
+                println!(
+                    "  {} Сетевой транспорт настроен; доступ к модели проверяется реальным запросом в Antigravity.",
+                    paint(Tone::Muted, "Важно:")
+                );
+            }
+        }
     }
     if !summary.notes.is_empty() {
         println!("\n  Обратите внимание:");
@@ -875,7 +896,10 @@ pub fn handle_unlock_all() -> bool {
     clear_screen();
     banner();
     style::screen_title("ВКЛЮЧЕНИЕ ОБХОДА");
-    let mut summary = Summary::default();
+    let mut summary = Summary {
+        model_check_note: true,
+        ..Summary::default()
+    };
     if !check_vpn_before_setup(&mut attempt) {
         attempt.finish(AttemptOutcome::Failed);
         finish_setup(SetupStatus::Failed, started, UNLOCK_VERDICTS, &summary);
@@ -938,13 +962,16 @@ pub fn handle_patch_files_only() -> bool {
 }
 pub fn handle_dns_only() -> bool {
     const VERDICTS: Verdicts = (
-        "Готово — подключение настроено",
-        "Подключение настроено, но есть замечания",
+        "Готово — сетевой транспорт настроен",
+        "Сетевой транспорт настроен, но есть замечания",
         "Подключение не настроено",
     );
     let started = Instant::now();
     let mut attempt = AttemptRecorder::start(Operation::Dns);
-    let mut summary = Summary::default();
+    let mut summary = Summary {
+        model_check_note: true,
+        ..Summary::default()
+    };
     if !check_vpn_before_setup(&mut attempt) {
         attempt.finish(AttemptOutcome::Failed);
         finish_setup(SetupStatus::Failed, started, VERDICTS, &summary);
@@ -1509,6 +1536,7 @@ pub fn handle_rollback() -> bool {
     let mut summary = Summary {
         next: Some("можно открыть Antigravity — он работает так же, как до включения обхода."),
         notes: Vec::new(),
+        model_check_note: false,
     };
     if !ok {
         summary
@@ -1538,33 +1566,397 @@ const ROLLBACK_VERDICTS: Verdicts = (
     "Обход отключён не полностью",
 );
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConnVerdict {
+    Ok,
+    PrimarySkippedMuted,
+    DirectGoogleLeak { ip: Option<String> },
+    FakeIpWarn { ip: Option<String> },
+    Ipv6Warn { ip: Option<String> },
+    Error,
+}
+
+fn is_fake_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            a == 198 && (b == 18 || b == 19)
+        }
+        std::net::IpAddr::V6(_) => false,
+    }
+}
+
+fn report_connected_ip(report: &crate::net::health::ConnReport) -> Option<std::net::IpAddr> {
+    report
+        .connected
+        .as_deref()
+        .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+        .map(|addr| addr.ip())
+        .or_else(|| {
+            report
+                .resolved
+                .iter()
+                .find_map(|s| s.parse::<std::net::IpAddr>().ok())
+        })
+}
+
+fn report_uses_fake_ip(report: &crate::net::health::ConnReport) -> bool {
+    report_connected_ip(report).is_some_and(is_fake_ip)
+        || report
+            .resolved
+            .iter()
+            .filter_map(|s| s.parse::<std::net::IpAddr>().ok())
+            .any(is_fake_ip)
+}
+
+fn classify_conn_report(
+    report: &crate::net::health::ConnReport,
+    daily_active_and_healthy: bool,
+) -> ConnVerdict {
+    if report.error.is_some() {
+        if report.host == crate::net::provider::PRIMARY_CLOUD_CODE && daily_active_and_healthy {
+            return ConnVerdict::PrimarySkippedMuted;
+        }
+        return ConnVerdict::Error;
+    }
+    let ip = report_connected_ip(report).map(|addr| addr.to_string());
+    if report.looks_like_google {
+        return ConnVerdict::DirectGoogleLeak { ip };
+    }
+    if report_uses_fake_ip(report) {
+        return ConnVerdict::FakeIpWarn { ip };
+    }
+    if report.used_ipv6 {
+        return ConnVerdict::Ipv6Warn { ip };
+    }
+    ConnVerdict::Ok
+}
+
+fn daily_mode_active() -> bool {
+    if crate::diagnostics::daily_endpoint_configured() {
+        return true;
+    }
+    if let Ok(entries) = crate::net::hosts::owned_entries() {
+        let has_daily = entries
+            .iter()
+            .any(|(h, _)| h.eq_ignore_ascii_case(crate::net::provider::DAILY_CLOUD_CODE));
+        let has_primary = entries
+            .iter()
+            .any(|(h, _)| h.eq_ignore_ascii_case(crate::net::provider::PRIMARY_CLOUD_CODE));
+        if has_daily && !has_primary {
+            return true;
+        }
+    }
+    false
+}
+
+fn daily_is_healthy(reports: &[crate::net::health::ConnReport]) -> bool {
+    reports.iter().any(|report| {
+        report.host == crate::net::provider::DAILY_CLOUD_CODE
+            && report.error.is_none()
+            && !report.looks_like_google
+    })
+}
+
+fn model_explanation(state: crate::model_status::State) -> Option<&'static str> {
+    use crate::model_status::State;
+    match state {
+        State::LicenseRequired => Some(
+            "Это ограничение лицензии на стороне аккаунта Google (#3501), а не ошибка обхода. \
+             Сетевой обход работает — проверьте подписку или войдите под другим аккаунтом; Issue создавать не нужно.",
+        ),
+        State::VerificationRequired => Some(
+            "Google запросил верификацию аккаунта (ограничение на стороне аккаунта, не ошибка обхода). \
+             Пройдите проверку в аккаунте Google или используйте другой аккаунт; Issue создавать не нужно.",
+        ),
+        State::AccountIneligible => Some(
+            "Google отклонил сам аккаунт (not eligible for Gemini Code Assist). \
+             Это ограничение на стороне аккаунта Google, а не патчера — попробуйте другой Google-аккаунт.",
+        ),
+        State::RateLimited => Some(
+            "Достигнут лимит запросов (квота) аккаунта Google. Подождите сброса лимита или смените модель — это не ошибка обхода.",
+        ),
+        State::DeadLocalProxy => Some(
+            "Клиент пытается подключиться через неработающий локальный прокси (127.0.0.1). \
+             Проверьте системный прокси, переменные HTTP_PROXY/HTTPS_PROXY и jetski.cloudCodeUrl в settings.json.",
+        ),
+        State::RegionBlocked => Some(
+            "Google API вернул региональный отказ (HTTP 400). Проверьте, что выше нет утечки на прямой IP Google, \
+             отключите VPN или повторите пункт 1 для смены релея.",
+        ),
+        _ => None,
+    }
+}
+
+fn report_stop_warning(state: crate::model_status::State) -> Option<&'static str> {
+    use crate::model_status::State;
+    if !state.is_account_restriction() {
+        return None;
+    }
+    match state {
+        State::LicenseRequired => Some(
+            "В журнале обнаружена ошибка лицензии Google (#3501 / SUBSCRIPTION_REQUIRED). \
+             Это ограничение аккаунта Google, а не ошибка обхода.",
+        ),
+        State::VerificationRequired => Some(
+            "В журнале обнаружен запрос верификации аккаунта Google (Verification Required). \
+             Это проверка безопасности аккаунта Google, а не ошибка обхода.",
+        ),
+        State::AccountIneligible => Some(
+            "В журнале обнаружен отказ по аккаунту Google (AccountIneligible / not eligible). \
+             Это ограничение самого аккаунта Google, а не ошибка патчера или обхода.",
+        ),
+        _ => None,
+    }
+}
+
+fn diagnostics_overall_ok(
+    agent_ok: bool,
+    relay_failed: bool,
+    dead_proxy_found: bool,
+    observation_warning: bool,
+) -> bool {
+    agent_ok && !relay_failed && !dead_proxy_found && !observation_warning
+}
+
 pub fn handle_diagnostics() -> bool {
     clear_screen();
     banner();
     style::screen_title("ПРОВЕРКА ПОДКЛЮЧЕНИЯ");
-    // Reading the IDE logs does not depend on the network checks.
-    let observation = std::thread::spawn(crate::model_status::snapshot);
+    // Run log inspection, web probes and local service/network checks alongside
+    // the Agent probes so diagnostics stays within one short wait.
+    let observation_job = std::thread::spawn(crate::model_status::snapshot);
+    let gemini_job = std::thread::spawn(|| crate::net::health::probe_host("gemini.google.com"));
+    let aistudio_job = std::thread::spawn(|| crate::net::health::probe_host("aistudio.google.com"));
+    let local_job = std::thread::spawn(|| {
+        let relay_ok = crate::net::relay_ready(std::time::Duration::from_millis(250));
+        let running = crate::system::service::running_state();
+        let owners = if relay_ok {
+            Vec::new()
+        } else {
+            crate::system::process::udp_port_owners(
+                crate::net::relay::LISTEN_IP.parse().unwrap(),
+                crate::net::relay::LISTEN_PORT,
+            )
+        };
+        let (rules, _, _) = crate::net::nrpt::get_nrpt_status_info();
+        let hosts_count = crate::net::hosts::owned_entries()
+            .ok()
+            .map_or(0, |entries| entries.len());
+        let egress = crate::net::egress::detect();
+        let dead_proxies = crate::diagnostics::dead_local_proxies();
+        (
+            relay_ok,
+            running,
+            owners,
+            rules,
+            hosts_count,
+            egress,
+            dead_proxies,
+        )
+    });
     let reports = {
         let progress = Progress::new();
         progress.working("Проверяем связь с серверами Google");
         crate::net::health::probe_all()
     };
-    let mut ok = true;
+    let daily_active_and_healthy = daily_mode_active() && daily_is_healthy(&reports);
+    let mut agent_ok = true;
     for report in &reports {
         let label = capitalized(crate::net::server_label(&report.host));
-        if let Some(error) = &report.error {
-            operation_error(&format!("{label}: нет связи"), error);
-            ok = false;
-        } else {
-            println!("  {} {label}: связь есть", mark(Tone::Ok));
+        match classify_conn_report(report, daily_active_and_healthy) {
+            ConnVerdict::Ok => {
+                println!("  {} {label}: связь есть", mark(Tone::Ok));
+            }
+            ConnVerdict::PrimarySkippedMuted => {
+                println!(
+                    "  {} {label}: недоступен, используется резервный daily — это штатно",
+                    mark(Tone::Muted)
+                );
+            }
+            ConnVerdict::DirectGoogleLeak { ip } => {
+                let suffix = ip
+                    .as_deref()
+                    .map(|ip| format!(" ({ip})"))
+                    .unwrap_or_default();
+                eprintln!(
+                    "  {} {label}: трафик идёт напрямую на Google{suffix} в обход прокси",
+                    mark(Tone::Error)
+                );
+                eprintln!(
+                    "    {} проверьте системный DNS, отключите VPN и выберите пункт 1.",
+                    paint(Tone::Accent, "Что сделать:")
+                );
+                agent_ok = false;
+            }
+            ConnVerdict::FakeIpWarn { ip } => {
+                let suffix = ip
+                    .as_deref()
+                    .map(|ip| format!(" ({ip})"))
+                    .unwrap_or_default();
+                println!(
+                    "  {} {label}: перехвачено TUN VPN (Fake-IP{suffix})",
+                    mark(Tone::Warn)
+                );
+            }
+            ConnVerdict::Ipv6Warn { ip } => {
+                let suffix = ip
+                    .as_deref()
+                    .map(|ip| format!(" ({ip})"))
+                    .unwrap_or_default();
+                println!(
+                    "  {} {label}: используется IPv6{suffix} — возможна утечка региона",
+                    mark(Tone::Warn)
+                );
+            }
+            ConnVerdict::Error => {
+                operation_error(
+                    &format!("{label}: нет связи"),
+                    report.error.as_deref().unwrap_or("неизвестная ошибка"),
+                );
+                agent_ok = false;
+            }
         }
     }
+
+    let gemini_report = gemini_job
+        .join()
+        .unwrap_or_else(|_| crate::net::health::probe_host("gemini.google.com"));
+    let aistudio_report = aistudio_job
+        .join()
+        .unwrap_or_else(|_| crate::net::health::probe_host("aistudio.google.com"));
+    println!("\n  Веб-сервисы (Gemini / AI Studio):");
+    for (report, label) in [
+        (&gemini_report, "Gemini (gemini.google.com)"),
+        (&aistudio_report, "AI Studio (aistudio.google.com)"),
+    ] {
+        match classify_conn_report(report, false) {
+            ConnVerdict::Ok => println!("    {} {label}: связь есть", mark(Tone::Ok)),
+            ConnVerdict::DirectGoogleLeak { ip } => {
+                let suffix = ip
+                    .as_deref()
+                    .map(|ip| format!(" ({ip})"))
+                    .unwrap_or_default();
+                println!(
+                    "    {} {label}: трафик идёт напрямую на Google{suffix}",
+                    mark(Tone::Error)
+                );
+            }
+            ConnVerdict::FakeIpWarn { ip } => {
+                let suffix = ip
+                    .as_deref()
+                    .map(|ip| format!(" ({ip})"))
+                    .unwrap_or_default();
+                println!(
+                    "    {} {label}: перехвачено TUN VPN (Fake-IP{suffix})",
+                    mark(Tone::Warn)
+                );
+            }
+            ConnVerdict::Ipv6Warn { ip } => {
+                let suffix = ip
+                    .as_deref()
+                    .map(|ip| format!(" ({ip})"))
+                    .unwrap_or_default();
+                println!(
+                    "    {} {label}: используется IPv6{suffix} — возможна утечка региона",
+                    mark(Tone::Warn)
+                );
+            }
+            ConnVerdict::Error => {
+                let detail = readable_cause(report.error.as_deref().unwrap_or(""));
+                println!("    {} {label}: нет связи ({detail})", mark(Tone::Warn));
+            }
+            ConnVerdict::PrimarySkippedMuted => {}
+        }
+    }
+
+    let (relay_ok, running, port_53_owners, rules, hosts_count, egress, dead_proxies) =
+        local_job.join().unwrap_or_else(|_| {
+            (
+                false,
+                Err("ошибка проверки".into()),
+                Vec::new(),
+                0,
+                0,
+                None,
+                Vec::new(),
+            )
+        });
+    let bypass_configured = rules > 0 || hosts_count > 0;
+    let mut relay_failed = false;
+    println!();
+    if relay_ok {
+        println!("  {} Локальный DNS-релей: отвечает", mark(Tone::Ok));
+    } else if matches!(running, Ok(true)) {
+        eprintln!(
+            "  {} Локальный DNS-релей: служба запущена, но не отвечает на порту {} — выполните пункт 1",
+            mark(Tone::Error),
+            crate::net::relay::HEALTH_PORT
+        );
+        relay_failed = true;
+    } else if !port_53_owners.is_empty() {
+        eprintln!(
+            "  {} Локальный DNS-релей: не отвечает, порт 53 занят ({})",
+            mark(Tone::Error),
+            port_53_owners.join(", ")
+        );
+        relay_failed = true;
+    } else if bypass_configured {
+        eprintln!(
+            "  {} Локальный DNS-релей: не запущен при включённом обходе — выполните пункт 1",
+            mark(Tone::Error)
+        );
+        relay_failed = true;
+    } else {
+        println!(
+            "  {} Локальный DNS-релей: выключен (для включения выберите пункт 1)",
+            mark(Tone::Muted)
+        );
+    }
+
+    #[cfg(windows)]
+    let vpn_active =
+        crate::net::windows_connect::vpn_present() || egress.as_ref().is_some_and(|e| e.vpn_active);
+    #[cfg(not(windows))]
+    let vpn_active = egress.as_ref().is_some_and(|e| e.vpn_active);
+    if vpn_active {
+        println!(
+            "  {} Активен VPN — он может перехватывать DNS или маршруты обхода.",
+            mark(Tone::Warn)
+        );
+    } else {
+        println!("  {} VPN: не обнаружен", mark(Tone::Muted));
+    }
+
+    let dead_proxy_found = !dead_proxies.is_empty();
+    if dead_proxy_found {
+        eprintln!(
+            "  {} Обнаружен неработающий локальный прокси: {}",
+            mark(Tone::Error),
+            dead_proxies.join(", ")
+        );
+        eprintln!(
+            "    {} отключите остаточный прокси в системе/окружении и повторите.",
+            paint(Tone::Accent, "Что сделать:")
+        );
+    }
+
     println!("\n  Проверена только связь с серверами. Работает ли модель в вашем аккаунте,");
     println!("  эта проверка не показывает: откройте Antigravity и отправьте короткий запрос.");
-    let observation = observation
+    let observation = observation_job
         .join()
         .unwrap_or_else(|_| crate::model_status::snapshot());
-    println!("\n  Модель: {}.", observation.label());
+    let obs_tone = match observation.state {
+        crate::model_status::State::RegionBlocked | crate::model_status::State::DeadLocalProxy => {
+            Tone::Error
+        }
+        _ if observation.warning() => Tone::Warn,
+        _ => Tone::Muted,
+    };
+    println!("\n  {} Модель: {}.", mark(obs_tone), observation.label());
+    if let Some(explanation) = model_explanation(observation.state) {
+        println!("    {}", paint(obs_tone, explanation));
+    }
     println!("  Учитываются события за 15 минут. Начало ответа не подтверждает его завершение.");
     if observation.last_failure.is_some()
         && observation.state == crate::model_status::State::StreamStarted
@@ -1574,7 +1966,7 @@ pub fn handle_diagnostics() -> bool {
     if observation.partial {
         println!("  Прочитана только часть журналов; сведения могут быть неполными.");
     }
-    for report in &reports {
+    for report in reports.iter().chain([&gemini_report, &aistudio_report]) {
         crate::net::relay::log_event(&format!("Диагностика: {report:?}"));
     }
     #[cfg(windows)]
@@ -1582,9 +1974,13 @@ pub fn handle_diagnostics() -> bool {
         "System DoH disabled: {}",
         crate::net::doh::is_doh_disabled()
     ));
-    if let Some(egress) = crate::net::egress::detect() {
-        crate::net::relay::log_event(&format!("VPN active: {}", egress.vpn_active));
-    }
+    crate::net::relay::log_event(&format!("VPN active: {vpn_active}"));
+    let ok = diagnostics_overall_ok(
+        agent_ok,
+        relay_failed,
+        dead_proxy_found,
+        observation.warning(),
+    );
     if !ok {
         print_error_details();
     }
@@ -1593,6 +1989,28 @@ pub fn handle_diagnostics() -> bool {
 }
 
 pub fn handle_save_diagnostics(directory: Option<&std::path::Path>) -> bool {
+    let obs = crate::model_status::snapshot_for_diagnostics();
+    if let Some(warning) = report_stop_warning(obs.state) {
+        println!();
+        println!(
+            "  {} {}",
+            mark(Tone::Warn),
+            style::bold(&paint(Tone::Warn, "Внимание перед созданием Issue:"))
+        );
+        println!("    {warning}");
+        println!(
+            "    Если проблема связана только с этим сообщением, создавать Issue не требуется."
+        );
+        if directory.is_none() && crate::system::env::args().len() <= 1 {
+            println!();
+            style::menu_item("1", "Всё равно сохранить отчёт диагностики", Tone::Plain);
+            style::menu_item("0", "Отмена — вернуться в меню", Tone::Ok);
+            println!();
+            if choose(&["1", "0"]) == "0" {
+                return false;
+            }
+        }
+    }
     println!("\n  Собираем диагностику подключения и приложения…");
     println!("  Отчёт сохраняется локально; тексты переписок и токены не включаются.");
     let ok = match crate::diagnostics::save(directory) {
@@ -1608,6 +2026,119 @@ pub fn handle_save_diagnostics(directory: Option<&std::path::Path>) -> bool {
     };
     pause();
     ok
+}
+
+#[cfg(test)]
+mod diagnostics_ui_tests {
+    use super::*;
+    use crate::model_status::State;
+    use crate::net::health::ConnReport;
+
+    #[test]
+    fn conn_report_classification_catches_google_leak_fake_ip_ipv6_and_daily_skip() {
+        let proxy_ok = ConnReport {
+            host: crate::net::provider::DAILY_CLOUD_CODE.into(),
+            resolved: vec!["45.131.64.204".into()],
+            connected: Some("45.131.64.204:443".into()),
+            http_status: Some(404),
+            ..Default::default()
+        };
+        assert_eq!(classify_conn_report(&proxy_ok, false), ConnVerdict::Ok);
+
+        // Direct Google IP must be an error even when HTTP status < 500 (error == None).
+        let direct_google = ConnReport {
+            host: crate::net::provider::PRIMARY_CLOUD_CODE.into(),
+            resolved: vec!["172.217.116.4".into()],
+            connected: Some("172.217.116.4:443".into()),
+            looks_like_google: true,
+            http_status: Some(404),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_conn_report(&direct_google, true),
+            ConnVerdict::DirectGoogleLeak {
+                ip: Some("172.217.116.4".into())
+            }
+        );
+
+        // Fake-IP (198.18.0.0/15) must warn.
+        let fake_ip = ConnReport {
+            host: crate::net::provider::DAILY_CLOUD_CODE.into(),
+            resolved: vec!["198.18.0.42".into()],
+            connected: Some("198.18.0.42:443".into()),
+            http_status: Some(200),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_conn_report(&fake_ip, false),
+            ConnVerdict::FakeIpWarn {
+                ip: Some("198.18.0.42".into())
+            }
+        );
+        assert!(is_fake_ip("198.18.0.1".parse().unwrap()));
+        assert!(is_fake_ip("198.19.255.254".parse().unwrap()));
+        assert!(!is_fake_ip("198.17.0.1".parse().unwrap()));
+        assert!(!is_fake_ip("198.20.0.1".parse().unwrap()));
+
+        // IPv6 must warn.
+        let ipv6 = ConnReport {
+            host: "gemini.google.com".into(),
+            resolved: vec!["2001:db8::1".into()],
+            connected: Some("[2001:db8::1]:443".into()),
+            used_ipv6: true,
+            http_status: Some(200),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_conn_report(&ipv6, false),
+            ConnVerdict::Ipv6Warn {
+                ip: Some("2001:db8::1".into())
+            }
+        );
+
+        // #105: unreachable primary cloudcode-pa is Muted (not error) when daily is active & healthy.
+        let primary_down = ConnReport {
+            host: crate::net::provider::PRIMARY_CLOUD_CODE.into(),
+            error: Some("TLS: общий срок проверки истёк".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_conn_report(&primary_down, true),
+            ConnVerdict::PrimarySkippedMuted
+        );
+        assert_eq!(
+            classify_conn_report(&primary_down, false),
+            ConnVerdict::Error
+        );
+    }
+
+    #[test]
+    fn diagnostics_return_code_and_report_stop_warnings_reflect_model_state() {
+        assert!(diagnostics_overall_ok(true, false, false, false));
+        assert!(!diagnostics_overall_ok(true, false, false, true));
+        assert!(!diagnostics_overall_ok(true, true, false, false));
+        assert!(!diagnostics_overall_ok(true, false, true, false));
+        assert!(!diagnostics_overall_ok(false, false, false, false));
+
+        for state in [
+            State::LicenseRequired,
+            State::VerificationRequired,
+            State::AccountIneligible,
+        ] {
+            assert!(report_stop_warning(state).is_some(), "{state:?}");
+            assert!(model_explanation(state).is_some(), "{state:?}");
+        }
+        for state in [
+            State::RegionBlocked,
+            State::DeadLocalProxy,
+            State::RateLimited,
+        ] {
+            assert!(report_stop_warning(state).is_none(), "{state:?}");
+            assert!(model_explanation(state).is_some(), "{state:?}");
+        }
+        assert!(report_stop_warning(State::NoRecentEvents).is_none());
+        assert!(model_explanation(State::NoRecentEvents).is_none());
+    }
 }
 
 pub fn run_app() {

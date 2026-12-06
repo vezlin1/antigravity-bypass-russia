@@ -200,11 +200,15 @@ fn record_path() -> PathBuf {
 }
 
 fn save_record(path: &Path, record: &AttemptRecord) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
+    if path.parent() == Some(config::directory().as_path()) {
+        config::ensure_directory()?;
+    } else if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let bytes = serde_json::to_vec_pretty(record).map_err(|e| e.to_string())?;
-    robust_write_file(path, &bytes)
+    robust_write_file(path, &bytes)?;
+    config::inherit_directory_owner(path)?;
+    Ok(())
 }
 
 pub(super) fn safe_file_name(path: &Path) -> Option<String> {
@@ -260,6 +264,15 @@ pub fn classify_error(
         "legacy_patch_missing_backup"
     } else if has(&["частичный патч"]) {
         "partial_patch_missing_backup"
+    } else if has(&[
+        "invalid_section",
+        "секция за пределами файла",
+        "некорректное смещение секции",
+        "некорректная секция",
+        "переполнение секции",
+        "выходит за пределы секции",
+    ]) {
+        "invalid_section"
     } else if has(&["не поддерживается"]) {
         "unsupported_version"
     } else if has(&["неоднозначная"]) {
@@ -474,6 +487,20 @@ mod tests {
             Some("daily-cloudcode-pa.googleapis.com")
         );
         assert!(!serde_json::to_string(&route).unwrap().contains("SECRET"));
+
+        let truncated = classify_error(
+            "patch_files",
+            "Секция за пределами файла",
+            Some(TargetKind::LanguageServer),
+            Some(Path::new(
+                "C:\\Antigravity\\language_server_windows_x64.exe",
+            )),
+        );
+        assert_eq!(truncated.reason, "invalid_section");
+        assert_eq!(
+            truncated.file_name.as_deref(),
+            Some("language_server_windows_x64.exe")
+        );
     }
 
     #[test]

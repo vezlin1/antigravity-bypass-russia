@@ -419,6 +419,386 @@ fn windows_version() -> Result<(u64, u64, u64, u64), String> {
     ))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProxyTarget {
+    Empty,
+    Loopback(u16),
+    External,
+}
+
+fn parse_single_proxy_target(raw: &str) -> ProxyTarget {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return ProxyTarget::Empty;
+    }
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    // Strip optional userinfo and path/query without keeping them.
+    let authority = without_scheme
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .rsplit('@')
+        .next()
+        .unwrap_or("")
+        .trim();
+    let (host, port_str) = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((host, after)) = rest.split_once(']') else {
+            return ProxyTarget::External;
+        };
+        let port = after.strip_prefix(':').unwrap_or("");
+        (host, port)
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        (host, port)
+    } else {
+        return ProxyTarget::External;
+    };
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if is_loopback {
+        if let Ok(port) = port_str.parse::<u16>() {
+            if port > 0 {
+                return ProxyTarget::Loopback(port);
+            }
+        }
+    }
+    ProxyTarget::External
+}
+
+/// Parses either a single URL (`http://127.0.0.1:53129`) or a Windows
+/// `ProxyServer` list (`http=127.0.0.1:7890;https=127.0.0.1:7890`).
+fn parse_proxy_targets(raw: &str) -> Vec<ProxyTarget> {
+    let mut found = Vec::new();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return found;
+    }
+    if trimmed.contains('=') && !trimmed.contains("://") {
+        for part in trimmed.split(';') {
+            let value = part.split_once('=').map(|(_, v)| v).unwrap_or(part);
+            let target = parse_single_proxy_target(value);
+            if target != ProxyTarget::Empty && !found.contains(&target) {
+                found.push(target);
+            }
+        }
+    } else {
+        let target = parse_single_proxy_target(trimmed);
+        if target != ProxyTarget::Empty {
+            found.push(target);
+        }
+    }
+    found
+}
+
+fn probe_loopback_port(port: u16) -> bool {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
+}
+
+fn env_proxy_entries() -> Vec<(&'static str, String)> {
+    const VARS: &[(&str, &str)] = &[
+        ("HTTP_PROXY", "http_proxy"),
+        ("HTTPS_PROXY", "https_proxy"),
+        ("ALL_PROXY", "all_proxy"),
+    ];
+    let mut entries = Vec::new();
+    for (upper, lower) in VARS {
+        if let Some(val) = std::env::var(upper)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| std::env::var(lower).ok().filter(|v| !v.trim().is_empty()))
+        {
+            entries.push((*upper, val));
+        }
+    }
+    entries
+}
+
+#[cfg(windows)]
+fn system_proxy_raw() -> Option<(bool, Option<String>)> {
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    };
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+    let mut enabled = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let code = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            wide("ProxyEnable").as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut enabled as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    if code != 0 {
+        return None;
+    }
+    if enabled == 0 {
+        return Some((false, None));
+    }
+    let mut text = [0u16; 512];
+    let mut text_size = std::mem::size_of_val(&text) as u32;
+    let server_code = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            wide("ProxyServer").as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            text.as_mut_ptr().cast(),
+            &mut text_size,
+        )
+    };
+    let server = if server_code == 0 {
+        let len = text.iter().position(|&u| u == 0).unwrap_or(text.len());
+        Some(String::from_utf16_lossy(&text[..len]))
+    } else {
+        None
+    };
+    Some((true, server))
+}
+
+#[cfg(target_os = "macos")]
+fn system_proxy_raw() -> Option<(bool, Option<String>)> {
+    let text = command("/usr/sbin/scutil", &["--proxy"], Duration::from_secs(2)).ok()?;
+    let mut http_on = false;
+    let mut https_on = false;
+    let mut http_host = None;
+    let mut http_port = None;
+    let mut https_host = None;
+    let mut https_port = None;
+    for (key, value) in text.lines().filter_map(mac_field) {
+        match key {
+            "HTTPEnable" => http_on = value == "1",
+            "HTTPSEnable" => https_on = value == "1",
+            "HTTPProxy" => http_host = Some(value.to_owned()),
+            "HTTPPort" => http_port = value.parse::<u16>().ok(),
+            "HTTPSProxy" => https_host = Some(value.to_owned()),
+            "HTTPSPort" => https_port = value.parse::<u16>().ok(),
+            _ => {}
+        }
+    }
+    if !http_on && !https_on {
+        return Some((false, None));
+    }
+    let mut parts = Vec::new();
+    if http_on {
+        if let (Some(h), Some(p)) = (http_host, http_port) {
+            parts.push(format!("http={h}:{p}"));
+        }
+    }
+    if https_on {
+        if let (Some(h), Some(p)) = (https_host, https_port) {
+            parts.push(format!("https={h}:{p}"));
+        }
+    }
+    Some((true, (!parts.is_empty()).then(|| parts.join(";"))))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn system_proxy_raw() -> Option<(bool, Option<String>)> {
+    None
+}
+
+fn summarize_proxy_environment(
+    env_vars: &[(&str, String)],
+    cloud_code_url: Option<&str>,
+    system_proxy: Option<(bool, Option<String>)>,
+    probe: impl Fn(u16) -> bool,
+) -> (Value, Vec<String>) {
+    let mut env_reports = Vec::new();
+    let mut dead_labels = Vec::new();
+
+    for (var, raw) in env_vars {
+        for target in parse_proxy_targets(raw) {
+            match target {
+                ProxyTarget::Loopback(port) => {
+                    let reachable = probe(port);
+                    if !reachable {
+                        dead_labels.push(format!("{var}=127.0.0.1:{port}"));
+                    }
+                    env_reports.push(json!({
+                        "var": var,
+                        "loopback": true,
+                        "loopback_port": port,
+                        "tcp_reachable": reachable
+                    }));
+                }
+                ProxyTarget::External => {
+                    env_reports.push(json!({
+                        "var": var,
+                        "loopback": false
+                    }));
+                }
+                ProxyTarget::Empty => {}
+            }
+        }
+    }
+
+    let cloud_code_summary = cloud_code_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            if raw.eq_ignore_ascii_case(crate::core::endpoint::DAILY_ENDPOINT) {
+                json!({"kind": "daily"})
+            } else if raw.eq_ignore_ascii_case("https://cloudcode-pa.googleapis.com") {
+                json!({"kind": "primary"})
+            } else if let ProxyTarget::Loopback(port) = parse_single_proxy_target(raw) {
+                let reachable = probe(port);
+                if !reachable {
+                    dead_labels.push(format!("CLOUD_CODE_URL=127.0.0.1:{port}"));
+                }
+                json!({"kind": "loopback", "loopback_port": port, "tcp_reachable": reachable})
+            } else {
+                json!({"kind": "custom"})
+            }
+        });
+
+    let system_summary = match system_proxy {
+        Some((false, _)) => json!({"enabled": false}),
+        Some((true, Some(raw))) => {
+            let mut entries = Vec::new();
+            for target in parse_proxy_targets(&raw) {
+                match target {
+                    ProxyTarget::Loopback(port) => {
+                        let reachable = probe(port);
+                        if !reachable {
+                            dead_labels.push(format!("системный прокси 127.0.0.1:{port}"));
+                        }
+                        entries.push(json!({
+                            "loopback": true,
+                            "loopback_port": port,
+                            "tcp_reachable": reachable
+                        }));
+                    }
+                    ProxyTarget::External => {
+                        entries.push(json!({"loopback": false}));
+                    }
+                    ProxyTarget::Empty => {}
+                }
+            }
+            json!({"enabled": true, "targets": entries})
+        }
+        Some((true, None)) => json!({"enabled": true, "targets": []}),
+        None => json!({"status": "not_queried"}),
+    };
+
+    let report = json!({
+        "status": "ok",
+        "env_proxies": env_reports,
+        "cloud_code_url": cloud_code_summary,
+        "system_proxy": system_summary,
+        "dead_local_proxy_detected": !dead_labels.is_empty()
+    });
+    (report, dead_labels)
+}
+
+pub(super) fn proxy_environment() -> Value {
+    let env_vars = env_proxy_entries();
+    let cloud_code_url = std::env::var("CLOUD_CODE_URL").ok();
+    let system_proxy = system_proxy_raw();
+    summarize_proxy_environment(
+        &env_vars,
+        cloud_code_url.as_deref(),
+        system_proxy,
+        probe_loopback_port,
+    )
+    .0
+}
+
+pub(super) fn dead_local_proxies() -> Vec<String> {
+    let env_vars = env_proxy_entries();
+    let cloud_code_url = std::env::var("CLOUD_CODE_URL").ok();
+    let system_proxy = system_proxy_raw();
+    summarize_proxy_environment(
+        &env_vars,
+        cloud_code_url.as_deref(),
+        system_proxy,
+        probe_loopback_port,
+    )
+    .1
+}
+
+/// Checks whether the user's environment is configured to use the `daily`
+/// Cloud Code endpoint (`CLOUD_CODE_URL` env/registry/LaunchAgent/environment.d).
+pub(super) fn daily_endpoint_configured() -> bool {
+    let daily = crate::core::endpoint::DAILY_ENDPOINT;
+    if std::env::var("CLOUD_CODE_URL")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case(daily))
+    {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Registry::{RegGetValueW, RRF_NOEXPAND, RRF_RT_REG_SZ};
+        let (user_hive, environment) = crate::system::user_context::environment_key();
+        let name: Vec<u16> = "CLOUD_CODE_URL".encode_utf16().chain([0]).collect();
+        let mut buf = [0u16; 256];
+        let mut size = std::mem::size_of_val(&buf) as u32;
+        let code = unsafe {
+            RegGetValueW(
+                user_hive,
+                environment.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_SZ | RRF_NOEXPAND,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        if code == 0 {
+            let len = buf.iter().position(|&u| u == 0).unwrap_or(buf.len());
+            if String::from_utf16_lossy(&buf[..len])
+                .trim()
+                .eq_ignore_ascii_case(daily)
+            {
+                return true;
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = crate::system::env::expand_env_vars("~");
+        let plist = home
+            .join("Library")
+            .join("LaunchAgents")
+            .join("com.antigravity.bypass.daily-endpoint.plist");
+        if plist.is_file() {
+            return true;
+        }
+        for profile in [".zshenv", ".bash_profile"] {
+            if fs::read_to_string(home.join(profile))
+                .ok()
+                .is_some_and(|text| text.contains(daily))
+            {
+                return true;
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let home = crate::system::env::expand_env_vars("~");
+        let env_d = home
+            .join(".config")
+            .join("environment.d")
+            .join("90-antigravity-bypass.conf");
+        if fs::read_to_string(env_d)
+            .ok()
+            .is_some_and(|text| text.contains(daily))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,6 +840,46 @@ mod tests {
         assert_eq!(
             mac_route(" gateway: 192.168.0.1\n interface: en0\n hostname: SECRET")["interface"],
             "en0"
+        );
+    }
+
+    #[test]
+    fn proxy_environment_detects_dead_loopback_proxies_without_leaking_external_urls() {
+        let env_vars = vec![
+            ("HTTPS_PROXY", "http://127.0.0.1:53129".to_owned()),
+            (
+                "HTTP_PROXY",
+                "http://SECRET_USER:SECRET_PASS@SECRET_HOST.corp:8080".to_owned(),
+            ),
+        ];
+        let (report, dead) = summarize_proxy_environment(
+            &env_vars,
+            Some("http://localhost:8585"),
+            Some((
+                true,
+                Some("http=127.0.0.1:7890;https=127.0.0.1:7890".into()),
+            )),
+            |port| port == 7890,
+        );
+        let text = report.to_string();
+        for secret in ["SECRET_USER", "SECRET_PASS", "SECRET_HOST"] {
+            assert!(!text.contains(secret), "leaked {secret} in {text}");
+        }
+        assert_eq!(report["dead_local_proxy_detected"], true);
+        assert_eq!(report["env_proxies"][0]["loopback"], true);
+        assert_eq!(report["env_proxies"][0]["loopback_port"], 53129);
+        assert_eq!(report["env_proxies"][0]["tcp_reachable"], false);
+        assert_eq!(report["env_proxies"][1]["loopback"], false);
+        assert_eq!(report["cloud_code_url"]["kind"], "loopback");
+        assert_eq!(report["cloud_code_url"]["tcp_reachable"], false);
+        assert_eq!(report["system_proxy"]["enabled"], true);
+        assert_eq!(report["system_proxy"]["targets"][0]["tcp_reachable"], true);
+        assert_eq!(
+            dead,
+            vec![
+                "HTTPS_PROXY=127.0.0.1:53129",
+                "CLOUD_CODE_URL=127.0.0.1:8585"
+            ]
         );
     }
 }

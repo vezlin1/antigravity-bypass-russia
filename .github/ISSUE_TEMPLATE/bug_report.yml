@@ -1,0 +1,88 @@
+name: "Сообщить об ошибке"
+description: "Проблема с обходом, подключением, локальным DNS или настройкой приложения"
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Перед отправкой обращения убедитесь, что:
+        1. У вас установлена [последняя версия утилиты](https://github.com/vezlin1/antigravity-bypass-russia/releases/latest).
+        2. Ошибка **не** относится к [ограничениям аккаунта Google (`#3501`, `Verification Required`, `Quota`)](https://github.com/vezlin1/antigravity-bypass-russia#account-errors).
+        3. Проблема не связана с настольным приложением **Gemini Desktop (`Gemini.exe`)** — оно не поддерживается (используйте веб-версию `gemini.google.com`).
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: "Проверки перед отправкой"
+      options:
+        - label: "Я проверил(а), что использую последнюю версию с GitHub Releases"
+          required: true
+        - label: "Ошибка — НЕ #3501 (лицензия), НЕ Verification Required и НЕ Quota exceeded"
+          required: true
+        - label: "Я запустил(а) [5] Проверить подключение и прикладываю файл диагностики [7]"
+          required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: "Операционная система"
+      options:
+        - "Windows 11"
+        - "Windows 10"
+        - "macOS (Apple Silicon)"
+        - "macOS (Intel)"
+        - "Linux (Ubuntu / Debian / Mint)"
+        - "Linux (другой дистрибутив)"
+    validations:
+      required: true
+
+  - type: input
+    id: bypass_version
+    attributes:
+      label: "Версия утилиты (подтвердите, что последняя)"
+      description: "Указана в заголовке меню или выводе команды `--version`."
+      placeholder: "например, v3.1.1"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: client
+    attributes:
+      label: "Какой клиент не работает?"
+      options:
+        - "Antigravity App"
+        - "Antigravity IDE"
+        - "Расширение VS Code / Cursor / Windsurf"
+        - "Antigravity CLI (agy)"
+        - "Веб-версия Gemini / AI Studio"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: vpn
+    attributes:
+      label: "Включён ли VPN или прокси?"
+      options:
+        - "Нет"
+        - "Да (TUN VPN: Clash / Throne / Amnezia / WireGuard / другой)"
+        - "Да (обычный VPN / системный прокси)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: error_text
+    attributes:
+      label: "Точный текст ошибки в клиенте или вывод пункта [5]"
+      description: "Скопируйте текст ошибки из Antigravity или вывод [5] Проверить подключение."
+      placeholder: "Например: HTTP 400 FAILED_PRECONDITION / порт 53 занят / трафик идёт напрямую на Google..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: "Файл диагностики из пункта [7] (antigravity-diagnostics-*.json)"
+      description: "Выберите в меню [7] Сохранить диагностику и перетащите созданный JSON-файл сюда (или вставьте его содержимое). Пароли, токены и тексты переписок в отчёт не попадают."
+      placeholder: "Перетащите файл antigravity-diagnostics-*.json сюда или вставьте JSON..."
+    validations:
+      required: true

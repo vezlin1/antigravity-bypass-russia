@@ -549,7 +549,13 @@ pub fn collect() -> Value {
         ("service".into(), Box::new(service_summary)),
         (
             "model_observation".into(),
-            Box::new(|| serde_json::to_value(crate::model_status::snapshot()).unwrap()),
+            Box::new(|| {
+                serde_json::to_value(crate::model_status::snapshot_for_diagnostics()).unwrap()
+            }),
+        ),
+        (
+            "proxy_environment".into(),
+            Box::new(platform::proxy_environment),
         ),
         (
             "dns_capabilities".into(),
@@ -667,6 +673,14 @@ fn write_report(directory: &Path, report: &Value) -> Result<PathBuf, String> {
     }
     let (_, path) = file.keep().map_err(|e| e.to_string())?;
     Ok(path)
+}
+
+pub(crate) fn dead_local_proxies() -> Vec<String> {
+    platform::dead_local_proxies()
+}
+
+pub(crate) fn daily_endpoint_configured() -> bool {
+    platform::daily_endpoint_configured()
 }
 
 pub fn save(directory: Option<&Path>) -> Result<PathBuf, String> {

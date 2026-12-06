@@ -1,0 +1,236 @@
+name: Issue triage
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  issues: write
+  contents: read
+
+jobs:
+  triage:
+    name: Auto-label and triage new issues
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Classify issue and post helpful triage note
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue = context.payload.issue;
+            if (!issue) return;
+
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const issueNumber = issue.number;
+            const title = String(issue.title || '');
+            const body = String(issue.body || '');
+
+            // Parse GitHub Issue Form sections (`### Heading\n\nContent`).
+            const sections = new Map();
+            const headingRe = /^###\s+(.+?)\s*$/gm;
+            const matches = [...body.matchAll(headingRe)];
+            for (let i = 0; i < matches.length; i++) {
+              const name = matches[i][1].trim().toLowerCase();
+              const start = matches[i].index + matches[i][0].length;
+              const end = i + 1 < matches.length ? matches[i + 1].index : body.length;
+              sections.set(name, body.slice(start, end).trim());
+            }
+
+            // Strip checkbox boilerplate so template text ("НЕ #3501 / Verification Required")
+            // never triggers false account-error detection.
+            const strippedBody = body
+              .replace(/^###\s+Проверки перед отправкой[\s\S]*?(?=^###\s+|(?![\s\S]))/gmi, '')
+              .replace(/^\s*-\s*\[[ xX]\]\s+.*$/gm, '');
+            const userText = `${title}\n${strippedBody}`;
+
+            const labels = new Set();
+
+            // 1. OS label
+            const osText = (sections.get('операционная система') || userText).toLowerCase();
+            if (osText.includes('windows')) {
+              labels.add('os:windows');
+            } else if (osText.includes('macos') || osText.includes('darwin') || osText.includes('apple silicon')) {
+              labels.add('os:macos');
+            } else if (osText.includes('linux') || osText.includes('ubuntu') || osText.includes('debian') || osText.includes('mint')) {
+              labels.add('os:linux');
+            }
+
+            // 2. VPN conflict signal
+            const vpnText = (sections.get('включён ли vpn или прокси?') || '').toLowerCase();
+            if (
+              vpnText.startsWith('да') ||
+              /\b(198\.18\.|fake-?ip|throne|mihomo|sing-tun|wintun)\b/i.test(userText)
+            ) {
+              labels.add('area:vpn-conflict');
+            }
+
+            // 3. Account restriction signals (#3501, SUBSCRIPTION_REQUIRED, Verification Required)
+            const isAccount3501 =
+              /#3501\b/i.test(userText) ||
+              /\bsubscription_required\b/i.test(userText) ||
+              /do not have a valid license/i.test(userText) ||
+              /"state"\s*:\s*"license_required"/i.test(userText);
+            const isVerification =
+              /verification required/i.test(userText) ||
+              /verify your account/i.test(userText) ||
+              /\bvalidation_required\b/i.test(userText) ||
+              /"state"\s*:\s*"verification_required"/i.test(userText);
+            if (isAccount3501 || isVerification) {
+              labels.add('area:account-3501');
+            }
+
+            // 4. Patcher / new client version signals
+            if (
+              /^\[version\]/i.test(title) ||
+              /\b(unsupported_version|no_pattern_match|profile_mismatch|partial_patch_missing_backup|legacy_patch_missing_backup|invalid_section)\b/i.test(userText) ||
+              /версия.*не поддерживается/i.test(userText)
+            ) {
+              labels.add('area:patcher');
+            }
+
+            // 5. DNS / relay signals
+            if (
+              /\b(port_53_conflict|port_53_busy|relay_not_ready|relay_no_agent_answer|running_binary_mismatch|degraded_ports|doh_unreachable|127\.65\.71\.1)\b/i.test(userText)
+            ) {
+              labels.add('area:dns-relay');
+            }
+
+            // 6. Geo-block / direct Google leak signals
+            if (
+              /\b(failed_precondition|region_blocked|user location is not supported|looks_like_google"\s*:\s*true)\b/i.test(userText)
+            ) {
+              labels.add('area:geo-block');
+            }
+
+            // 7. Diagnostics presence check
+            const diagSection = sections.get('файл диагностики из пункта [7] (antigravity-diagnostics-*.json)') || body;
+            const hasDiagnostics =
+              /antigravity-diagnostics-/i.test(diagSection) ||
+              /"schema_version"\s*:\s*\d+/i.test(diagSection) ||
+              /"bypass_version"\s*:\s*"\d+\.\d+/i.test(diagSection) ||
+              /github\.com\/user-attachments\/files\//i.test(diagSection) ||
+              /\.json\b/i.test(diagSection);
+            if (!hasDiagnostics && !isAccount3501 && !isVerification) {
+              labels.add('needs-diagnostics');
+            }
+
+            // 8. Check outdated bypass_version against latest GitHub Release
+            const parseSemver = (raw) => {
+              if (!raw) return null;
+              const m = String(raw).match(/v?(\d+)\.(\d+)\.(\d+)/i);
+              return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+            };
+            const compareSemver = (a, b) => {
+              for (let i = 0; i < 3; i++) {
+                if (a[i] !== b[i]) return a[i] - b[i];
+              }
+              return 0;
+            };
+
+            let reportedVersionRaw = null;
+            const jsonVer = body.match(/"bypass_version"\s*:\s*"([^"]+)"/i);
+            if (jsonVer) {
+              reportedVersionRaw = jsonVer[1];
+            } else {
+              const formVer =
+                sections.get('версия утилиты (подтвердите, что последняя)') ||
+                sections.get('версия утилиты обхода') ||
+                '';
+              if (formVer && !/^_no response_$/i.test(formVer)) {
+                reportedVersionRaw = formVer;
+              }
+            }
+            const reportedSemver = parseSemver(reportedVersionRaw);
+
+            let outdatedLatestTag = null;
+            if (reportedSemver) {
+              try {
+                const { data: latest } = await github.rest.repos.getLatestRelease({ owner, repo });
+                const latestSemver = parseSemver(latest && latest.tag_name);
+                if (latestSemver && compareSemver(reportedSemver, latestSemver) < 0) {
+                  outdatedLatestTag = latest.tag_name;
+                }
+              } catch (err) {
+                core.info(`Could not check latest release: ${err.message}`);
+              }
+            }
+
+            // Ensure target labels exist with clean colors, then apply them.
+            const labelMeta = {
+              'area:account-3501': { color: 'd4c5f9', description: 'Google account license (#3501) or verification restriction' },
+              'area:patcher': { color: 'fbca04', description: 'Binary/JS patcher or new client version compatibility' },
+              'area:dns-relay': { color: '0075ca', description: 'Local DNS relay, service, or port 53 conflict' },
+              'area:geo-block': { color: 'd93f0b', description: 'Google regional block (HTTP 400) or direct IP leak' },
+              'area:vpn-conflict': { color: 'e99695', description: 'Conflict with active VPN / TUN / proxy' },
+              'os:windows': { color: '1d76db', description: 'Windows' },
+              'os:macos': { color: '5319e7', description: 'macOS' },
+              'os:linux': { color: '0e8a16', description: 'Linux' },
+              'needs-diagnostics': { color: 'fef2c0', description: 'Missing diagnostics JSON from menu item [7]' },
+            };
+
+            const toApply = [...labels];
+            for (const name of toApply) {
+              const meta = labelMeta[name];
+              if (!meta) continue;
+              try {
+                await github.rest.issues.createLabel({
+                  owner,
+                  repo,
+                  name,
+                  color: meta.color,
+                  description: meta.description,
+                });
+              } catch (err) {
+                // 422 means label already exists.
+                if (err.status !== 422) {
+                  core.info(`createLabel(${name}) skipped: ${err.message}`);
+                }
+              }
+            }
+
+            if (toApply.length > 0) {
+              await github.rest.issues.addLabels({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                labels: toApply,
+              });
+            }
+
+            // Build one polite consolidated automated comment only when actionable.
+            const notes = [];
+            if (isAccount3501 || isVerification) {
+              notes.push(
+                '### Похоже на ограничение на стороне аккаунта Google (`#3501` / `SUBSCRIPTION_REQUIRED` / `Verification Required`)\n' +
+                'Это сообщение означает, что сетевой обход сработал, но ограничение выставил сам Google для данного аккаунта (лицензия или верификация). ' +
+                'Подробности и рекомендации: [3 ошибки, которые НЕ относятся к обходу](https://github.com/' + owner + '/' + repo + '#account-errors).'
+              );
+            }
+            if (outdatedLatestTag) {
+              const shownReported = reportedSemver.join('.');
+              notes.push(
+                `### Используется устаревшая версия утилиты (\`v${shownReported}\`)\n` +
+                `Актуальный релиз — [**\`${outdatedLatestTag}\`**](https://github.com/${owner}/${repo}/releases/latest). ` +
+                'Пожалуйста, обновитесь до последней версии, повторите пункт **[1] Включить обход** и, если проблема сохранится, приложите новый отчёт диагностики **[7]**.'
+              );
+            }
+            if (labels.has('needs-diagnostics')) {
+              notes.push(
+                '### Не хватает файла диагностики `[7]`\n' +
+                'Чтобы мы могли быстрее помочь, выберите в меню утилиты **[7] Сохранить диагностику** и прикрепите созданный файл `antigravity-diagnostics-*.json` в комментарий (он не содержит паролей, токенов и текстов переписок).'
+              );
+            }
+
+            if (notes.length > 0) {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                body:
+                  'Спасибо за обращение! Автоматическая проверка заметила следующее:\n\n' +
+                  notes.join('\n\n') +
+                  '\n\n---\n<sub>Автоматический триаж • если мы ошиблись, просто ответьте в этом обращении.</sub>',
+              });
+            }

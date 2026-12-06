@@ -1,0 +1,63 @@
+name: "Новая версия Antigravity / IDE / CLI не поддерживается"
+description: "Ошибка unsupported_version, no_pattern_match или profile_mismatch после обновления клиента"
+title: "[version] Новая версия клиента не поддерживается: "
+labels: ["area:patcher"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Используйте эту форму, если после обновления **Antigravity App**, **Antigravity IDE**, **расширения VS Code/Cursor** или **Antigravity CLI (`agy`)** утилита сообщает `Версия не поддерживается` (`unsupported_version` / `no_pattern_match` / `profile_mismatch`).
+
+        Сначала убедитесь, что вы используете [последнюю версию утилиты](https://github.com/vezlin1/antigravity-bypass-russia/releases/latest).
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: "Операционная система"
+      options:
+        - "Windows 11"
+        - "Windows 10"
+        - "macOS (Apple Silicon)"
+        - "macOS (Intel)"
+        - "Linux (x86_64)"
+        - "Linux (ARM64)"
+    validations:
+      required: true
+
+  - type: input
+    id: bypass_version
+    attributes:
+      label: "Версия утилиты обхода"
+      placeholder: "например, v3.1.1"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: "Какой компонент не поддерживается?"
+      options:
+        - "Antigravity App (language_server)"
+        - "Antigravity IDE (main.js / app.asar)"
+        - "Расширение VS Code / Cursor / Windsurf (extension.js)"
+        - "Antigravity CLI (agy)"
+    validations:
+      required: true
+
+  - type: input
+    id: client_version
+    attributes:
+      label: "Версия клиента / расширения"
+      description: "Если известна (например, из раздела About или Marketplace)."
+      placeholder: "например, App 2.38.0 / extension 1.14.0 / CLI 1.5.20"
+    validations:
+      required: false
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: "Файл диагностики из пункта [7] (antigravity-diagnostics-*.json)"
+      description: "Обязательно приложите отчёт [7]: он содержит `file_name`, `sha256`, `profile`, `reason` и `versions` без личных путей и секретов."
+      placeholder: "Перетащите файл antigravity-diagnostics-*.json сюда или вставьте JSON..."
+    validations:
+      required: true

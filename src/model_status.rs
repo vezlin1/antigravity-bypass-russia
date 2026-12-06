@@ -9,6 +9,7 @@ use std::{
 };
 
 const FRESH_SECONDS: i64 = 15 * 60;
+const DIAGNOSTIC_FRESH_SECONDS: i64 = 60 * 60;
 const TAIL_BYTES: u64 = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -20,10 +21,21 @@ pub enum State {
     Unreadable,
     StreamStarted,
     RegionBlocked,
+    AccountIneligible,
     VerificationRequired,
     LicenseRequired,
+    DeadLocalProxy,
     RateLimited,
     RequestFailed,
+}
+
+impl State {
+    pub fn is_account_restriction(self) -> bool {
+        matches!(
+            self,
+            Self::LicenseRequired | Self::VerificationRequired | Self::AccountIneligible
+        )
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -61,8 +73,10 @@ impl Observation {
             State::Unreadable => "Журналы недоступны",
             State::StreamStarted => "В журнале: начало ответа",
             State::RegionBlocked => "В журнале: отказ по региону",
-            State::VerificationRequired => "В журнале: нужна верификация",
-            State::LicenseRequired => "В журнале: требуется лицензия аккаунта",
+            State::AccountIneligible => "В журнале: аккаунт не допущен (не баг)",
+            State::VerificationRequired => "В журнале: нужна верификация (аккаунт)",
+            State::LicenseRequired => "В журнале: лицензия #3501 (не баг)",
+            State::DeadLocalProxy => "В журнале: мёртвый локальный прокси",
             State::RateLimited => "В журнале: достигнут лимит запросов",
             State::RequestFailed => "В журнале: ошибка запроса",
         }
@@ -72,8 +86,10 @@ impl Observation {
             self.state,
             State::Unreadable
                 | State::RegionBlocked
+                | State::AccountIneligible
                 | State::VerificationRequired
                 | State::LicenseRequired
+                | State::DeadLocalProxy
                 | State::RateLimited
                 | State::RequestFailed
         )
@@ -81,21 +97,93 @@ impl Observation {
 }
 
 pub fn snapshot() -> Observation {
+    snapshot_within(FRESH_SECONDS)
+}
+
+/// Wider 60-minute lookback used by diagnostic reports `[7]` so a recent error
+/// does not vanish while the user searches for help before saving the report.
+pub fn snapshot_for_diagnostics() -> Observation {
+    snapshot_within(DIAGNOSTIC_FRESH_SECONDS)
+}
+
+fn snapshot_within(fresh_seconds: i64) -> Observation {
     let Ok(config) = crate::net::config::load() else {
         return Observation::empty(State::Unreadable);
     };
-    from_config(&config)
+    from_config_with_editors(&config, fresh_seconds, true)
 }
 
+#[cfg(test)]
 fn from_config(config: &crate::net::config::Config) -> Observation {
+    from_config_with_editors(config, FRESH_SECONDS, false)
+}
+
+fn from_config_with_editors(
+    config: &crate::net::config::Config,
+    fresh_seconds: i64,
+    include_editor_logs: bool,
+) -> Observation {
     if !config.watch_region_errors {
         return Observation::empty(State::Disabled);
     }
-    scan(
-        &config.log_roots,
+    let mut roots = config.log_roots.clone();
+    if include_editor_logs && !roots.is_empty() {
+        for root in editor_extension_log_roots() {
+            if !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+    }
+    scan_within(
+        &roots,
         time::OffsetDateTime::now_utc().unix_timestamp(),
         local_offset(),
+        fresh_seconds,
     )
+}
+
+fn editor_extension_log_roots() -> Vec<PathBuf> {
+    if crate::system::env::args().any(|arg| arg == crate::system::service::FORWARDER_FLAG) {
+        return Vec::new();
+    }
+    #[cfg(windows)]
+    let base = std::env::var_os("APPDATA").map(PathBuf::from);
+    #[cfg(not(windows))]
+    let base = Some(
+        crate::system::env::expand_env_vars("~").join(if cfg!(target_os = "macos") {
+            "Library/Application Support"
+        } else {
+            ".config"
+        }),
+    );
+    let Some(base) = base else {
+        return Vec::new();
+    };
+    let mut roots = Vec::new();
+    for product in ["Code", "Code - Insiders", "Cursor", "Windsurf", "VSCodium"] {
+        let logs_dir = base.join(product).join("logs");
+        roots.extend(newest_subdirs(&logs_dir, 4));
+    }
+    roots
+}
+
+fn newest_subdirs(dir: &Path, limit: usize) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<(SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).ok()?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return None;
+            }
+            Some((meta.modified().unwrap_or(UNIX_EPOCH), path))
+        })
+        .collect();
+    dirs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    dirs.into_iter().take(limit).map(|(_, p)| p).collect()
 }
 
 // Logs without an explicit zone use the machine's current wall clock. Only a
@@ -213,10 +301,47 @@ fn timestamp(line: &str, now: i64, offset: time::UtcOffset) -> Option<(i64, &str
     Some((date, &line[c.get(0)?.end()..]))
 }
 
+fn contains_token(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let len = needle.len();
+    let mut start = 0;
+    while let Some(offset) = haystack[start..].find(needle) {
+        let pos = start + offset;
+        let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let after_ok = pos + len == bytes.len() || !bytes[pos + len].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+fn mentions_antigravity_or_cloudcode(message: &str) -> bool {
+    message.contains("antigravity")
+        || message.contains("cloudcode")
+        || message.contains("cloudaicompanion")
+        || message.contains("aicode.googleapis.com")
+        || message.contains("gemini code assist")
+        || message.contains("loadcodeassist")
+        || message.contains("streamgeneratecontent")
+}
+
+#[cfg(test)]
 fn event(line: &str, now: i64, offset: time::UtcOffset) -> Option<Event> {
+    event_within(line, now, offset, FRESH_SECONDS, false)
+}
+
+fn event_within(
+    line: &str,
+    now: i64,
+    offset: time::UtcOffset,
+    fresh_seconds: i64,
+    exthost_only: bool,
+) -> Option<Event> {
     // A prompt, URL, arbitrary 403, or untimestamped text is not evidence.
     let (timestamp, message) = timestamp(line, now, offset)?;
-    if timestamp > now + 5 || now - timestamp > FRESH_SECONDS {
+    if timestamp > now + 5 || now - timestamp > fresh_seconds {
         return None;
     }
     let message = message.to_ascii_lowercase();
@@ -232,36 +357,79 @@ fn event(line: &str, now: i64, offset: time::UtcOffset) -> Option<Event> {
     {
         return None;
     }
+    if exthost_only && !mentions_antigravity_or_cloudcode(&message) {
+        return None;
+    }
     // Antigravity CLI reports failed model requests as "agent executor error:
     // generating and executing: …" and "Print mode: run ended with error …".
     let rpc = message.contains("streamgeneratecontent")
         || message.contains("cascade")
         || message.contains("language server")
         || message.contains("agent executor error")
-        || message.contains("run ended with error");
+        || message.contains("run ended with error")
+        || message.contains("cloudaicompanion")
+        || message.contains("loadcodeassist")
+        || message.contains("getuserinfo")
+        || message.contains("eligibility")
+        || message.contains("oauth2.googleapis.com")
+        || message.contains("proxyconnect")
+        || message.contains("bad gateway")
+        || contains_token(&message, "502");
     let error = message.contains("error")
         || message.contains("failed")
         || message.contains("permission_denied")
-        || message.contains("permissiondenied");
-    let state = if rpc
-        && error
-        && (message.contains("not available in your location")
-            || message.contains("not available in your region")
-            || message.contains("unsupported location")
-            || message.contains("user location is not supported")
-            || message.contains("not supported in your region")
-            || message.contains("region is not supported"))
-    {
+        || message.contains("permissiondenied")
+        || message.contains("subscription_required")
+        || message.contains("not eligible")
+        || message.contains("ineligible")
+        || message.contains("bad gateway")
+        || message.contains("connection refused")
+        || message.contains("actively refused")
+        || message.contains("econnrefused")
+        || message.contains("#3501")
+        || contains_token(&message, "502");
+    let loopback = message.contains("127.0.0.1")
+        || message.contains("localhost:")
+        || message.contains("[::1]");
+    let refused = message.contains("connection refused")
+        || message.contains("actively refused")
+        || message.contains("econnrefused");
+    let dead_local_proxy =
+        loopback && ((message.contains("proxyconnect") && (refused || error)) || (rpc && refused));
+    let is_region_text = message.contains("not available in your location")
+        || message.contains("not available in your region")
+        || message.contains("unsupported location")
+        || message.contains("user location is not supported")
+        || message.contains("not supported in your region")
+        || message.contains("region is not supported");
+    let is_ineligible_text = message.contains("not eligible for gemini code assist")
+        || message.contains("not eligible")
+        || message.contains("ineligible");
+    let is_verification_text = message.contains("verify your account")
+        || message.contains("verification required")
+        || message.contains("validation_required");
+    let is_license_text = message.contains("do not have a valid license")
+        || message.contains("subscription_required")
+        || message.contains("subscription required")
+        || message.contains("#3501");
+
+    let state = if dead_local_proxy {
+        State::DeadLocalProxy
+    } else if rpc && error && is_region_text {
         State::RegionBlocked
-    } else if rpc
-        && error
-        && (message.contains("verify your account")
-            || message.contains("verification required")
-            || message.contains("validation_required"))
-    {
+    } else if rpc && error && is_ineligible_text {
+        State::AccountIneligible
+    } else if rpc && error && is_verification_text {
         State::VerificationRequired
-    } else if rpc && error && message.contains("do not have a valid license") {
+    } else if error
+        && (message.contains("subscription_required")
+            || (rpc && is_license_text)
+            || (message.contains("#3501")
+                && (message.contains("license") || message.contains("product"))))
+    {
         State::LicenseRequired
+    } else if rpc && error && message.contains("failed_precondition") {
+        State::RegionBlocked
     } else if rpc
         && error
         && (message.contains("quota exceeded")
@@ -279,6 +447,16 @@ fn event(line: &str, now: i64, offset: time::UtcOffset) -> Option<Event> {
     Some(Event { state, timestamp })
 }
 
+fn is_exthost_log(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    (name.ends_with(".log") || name.contains(".log."))
+        && (name == "exthost.log" || name.starts_with("exthost."))
+}
+
 fn supported(path: &Path) -> bool {
     let name = path
         .file_name()
@@ -289,11 +467,14 @@ fn supported(path: &Path) -> bool {
         && (name.contains("language_server")
             || name.contains("language-server")
             || name.contains("antigravity")
-            || name.starts_with("cli-"))
+            || name.starts_with("cli-")
+            || name == "exthost.log"
+            || name.starts_with("exthost."))
 }
 
 fn discover(roots: &[PathBuf], deadline: Instant) -> (Vec<(SystemTime, PathBuf)>, bool) {
-    let mut stack: Vec<_> = roots.iter().map(|p| (p.clone(), 0)).collect();
+    // Push in reverse so primary roots are popped first before optional editor logs.
+    let mut stack: Vec<_> = roots.iter().rev().map(|p| (p.clone(), 0)).collect();
     let mut files = Vec::new();
     let mut partial = false;
     let mut visited = 0;
@@ -342,7 +523,17 @@ fn discover(roots: &[PathBuf], deadline: Instant) -> (Vec<(SystemTime, PathBuf)>
     (files, partial)
 }
 
+#[cfg(test)]
 fn scan(roots: &[PathBuf], now: i64, offset: time::UtcOffset) -> Observation {
+    scan_within(roots, now, offset, FRESH_SECONDS)
+}
+
+fn scan_within(
+    roots: &[PathBuf],
+    now: i64,
+    offset: time::UtcOffset,
+    fresh_seconds: i64,
+) -> Observation {
     let deadline = Instant::now() + Duration::from_millis(800);
     let (files, partial) = discover(roots, deadline);
     let mut result = Observation::empty(if files.is_empty() {
@@ -362,7 +553,7 @@ fn scan(roots: &[PathBuf], now: i64, offset: time::UtcOffset) -> Observation {
         if modified
             .duration_since(UNIX_EPOCH)
             .ok()
-            .is_none_or(|t| (t.as_secs() as i64) < now - FRESH_SECONDS)
+            .is_none_or(|t| (t.as_secs() as i64) < now - fresh_seconds)
         {
             continue;
         }
@@ -385,6 +576,7 @@ fn scan(roots: &[PathBuf], now: i64, offset: time::UtcOffset) -> Observation {
         };
         remaining = remaining.saturating_sub(bytes.len() as u64);
         result.files_checked += 1;
+        let exthost_only = is_exthost_log(&path);
         let text = String::from_utf8_lossy(&bytes);
         let mut lines = text.lines();
         if truncated {
@@ -401,7 +593,7 @@ fn scan(roots: &[PathBuf], now: i64, offset: time::UtcOffset) -> Observation {
             if line.len() > 16 * 1024 {
                 continue;
             }
-            if let Some(event) = event(line, now, offset) {
+            if let Some(event) = event_within(line, now, offset, fresh_seconds, exthost_only) {
                 if result.observed_at.is_none_or(|at| {
                     event.timestamp > at
                         || (event.timestamp == at && event.state != State::StreamStarted)
@@ -588,5 +780,119 @@ mod tests {
             time::UtcOffset::UTC
         )
         .is_none());
+    }
+
+    #[test]
+    fn recognizes_license_3501_account_ineligible_dead_proxy_and_expanded_rpcs() {
+        let parse = |s: &str| event(s, now(), time::UtcOffset::UTC).map(|e| e.state);
+
+        // #3501 / SUBSCRIPTION_REQUIRED via expanded RPCs or bare subscription code.
+        for line in [
+            "2026-09-26T11:59:00Z [error] cloudaicompanion.googleapis.com: error #3501",
+            "2026-09-26T11:59:00Z [warn] LoadCodeAssist: SUBSCRIPTION_REQUIRED",
+            "2026-09-26T11:59:00Z [error] SUBSCRIPTION_REQUIRED (#3501)",
+            "2026-09-26T11:59:00Z [warn] License check failed (#3501)",
+        ] {
+            assert_eq!(parse(line), Some(State::LicenseRequired), "{line}");
+        }
+
+        // Split: API HTTP 400 FAILED_PRECONDITION (RegionBlocked) vs AccountIneligible.
+        for line in [
+            "2026-09-26T11:59:00Z [error] LoadCodeAssist: HTTP 400 FAILED_PRECONDITION",
+            "2026-09-26T11:59:00Z [error] cloudaicompanion: FAILED_PRECONDITION (code 400): User location is not supported",
+        ] {
+            assert_eq!(parse(line), Some(State::RegionBlocked), "{line}");
+        }
+        for line in [
+            "2026-09-26T11:59:00Z [error] LoadCodeAssist: This account is not eligible for Gemini Code Assist",
+            "2026-09-26T11:59:00Z [warn] GetUserInfo: user is ineligible",
+            "2026-09-26T11:59:00Z [error] eligibility check failed: account is not eligible",
+            "2026-09-26T11:59:00Z [error] LoadCodeAssist: FAILED_PRECONDITION: not eligible for Gemini Code Assist",
+        ] {
+            assert_eq!(parse(line), Some(State::AccountIneligible), "{line}");
+        }
+
+        // DeadLocalProxy on 127.0.0.1 / localhost (Unix & Windows messages).
+        for line in [
+            "2026-09-26T11:59:00Z [error] Post \"https://oauth2.googleapis.com/token\": proxyconnect tcp: dial tcp 127.0.0.1:53129: connect: connection refused",
+            "2026-09-26T11:59:00Z [error] Post \"https://oauth2.googleapis.com/token\": proxyconnect tcp: dial tcp 127.0.0.1:53129: connectex: No connection could be made because the target machine actively refused it.",
+            "2026-09-26T11:59:00Z [error] LoadCodeAssist: Post \"http://127.0.0.1:8585/v1internal:loadCodeAssist\": dial tcp 127.0.0.1:8585: connect: connection refused",
+        ] {
+            assert_eq!(parse(line), Some(State::DeadLocalProxy), "{line}");
+        }
+
+        // 502 / Bad Gateway & oauth2 errors classify as RequestFailed (not ignored),
+        // while numeric substrings like 15020 do not falsely match 502.
+        for line in [
+            "2026-09-26T11:59:00Z [error] oauth2.googleapis.com: timeout",
+            "2026-09-26T11:59:00Z [warn] upstream returned 502 Bad Gateway",
+            "2026-09-26T11:59:00Z [error] HTTP 502",
+        ] {
+            assert_eq!(parse(line), Some(State::RequestFailed), "{line}");
+        }
+        assert_eq!(
+            parse("2026-09-26T11:59:00Z [error] unrelated port 15020 failed"),
+            None
+        );
+        assert!(State::LicenseRequired.is_account_restriction());
+        assert!(State::VerificationRequired.is_account_restriction());
+        assert!(State::AccountIneligible.is_account_restriction());
+        assert!(!State::RegionBlocked.is_account_restriction());
+        assert!(!State::DeadLocalProxy.is_account_restriction());
+    }
+
+    #[test]
+    fn diagnostic_window_reaches_60_minutes_and_exthost_filters_other_extensions_with_privacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let exthost = dir.path().join("exthost.log");
+        // 35 minutes before `now()` (outside 15m live window, inside 60m diagnostic window).
+        fs::write(
+            &exthost,
+            concat!(
+                "2026-09-26 11:25:00.100 [error] [google.antigravity] LoadCodeAssist: not eligible for Gemini Code Assist user=SECRET_EMAIL@example.com\n",
+                "2026-09-26 11:59:00.000 [error] [unrelated.extension] proxyconnect tcp: dial tcp 127.0.0.1:9999: connection refused SECRET_OTHER\n",
+            ),
+        )
+        .unwrap();
+        let ts_35m_ago = UNIX_EPOCH + Duration::from_secs((now() - 35 * 60) as u64);
+        File::options()
+            .write(true)
+            .open(&exthost)
+            .unwrap()
+            .set_modified(ts_35m_ago)
+            .unwrap();
+
+        // Live UI 15-minute window ignores the 35-minute-old event and the unrelated extension.
+        let live = scan(&[dir.path().into()], now(), time::UtcOffset::UTC);
+        assert_eq!(live.state, State::NoRecentEvents);
+
+        // Diagnostic 60-minute window captures AccountIneligible from exthost.log
+        // while ignoring the unrelated extension error and leaking zero PII or paths.
+        let diag = scan_within(
+            &[dir.path().into()],
+            now(),
+            time::UtcOffset::UTC,
+            DIAGNOSTIC_FRESH_SECONDS,
+        );
+        assert_eq!(diag.state, State::AccountIneligible);
+        assert!(diag.warning());
+        let json = serde_json::to_string(&diag).unwrap();
+        for secret in [
+            "SECRET_EMAIL",
+            "SECRET_OTHER",
+            "exthost",
+            &dir.path().display().to_string(),
+        ] {
+            assert!(!json.contains(secret), "leaked {secret} in {json}");
+        }
+
+        // 90 minutes later even the 60-minute diagnostic window expires.
+        let expired = scan_within(
+            &[dir.path().into()],
+            now() + 90 * 60,
+            time::UtcOffset::UTC,
+            DIAGNOSTIC_FRESH_SECONDS,
+        );
+        assert_eq!(expired.state, State::NoRecentEvents);
     }
 }

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: "Ошибка #3501, Verification Required или Quota? (Читать перед обращением)"
+    url: https://github.com/vezlin1/antigravity-bypass-russia#account-errors
+    about: "Это ограничения на стороне аккаунта Google, а не ошибка обхода — Issue создавать не нужно."
+  - name: "Последняя версия утилиты (GitHub Releases)"
+    url: https://github.com/vezlin1/antigravity-bypass-russia/releases/latest
+    about: "Перед созданием обращения убедитесь, что вы обновились до самой свежей версии."
