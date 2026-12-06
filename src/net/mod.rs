@@ -807,10 +807,10 @@ fn apply_dns_rules_with(
         if if_index > 0 || policy != RoutePolicy::Physical {
             relay::save_if_index(if_index)?;
         }
-        #[cfg(target_os = "linux")]
-        linux_dns::prepare(if_index)?;
         relay::save_route_policy(policy)?;
         relay::save_listen_ip(active_listen_ip)?;
+        #[cfg(target_os = "linux")]
+        linux_dns::prepare(if_index)?;
         relay::save_upstream_config(&udp_ips)?;
 
         progress(Stage(SetupStage::Service));
@@ -1165,7 +1165,10 @@ fn apply_dns_rules_with(
     };
 
     let mut msg = if relay_ok {
-        format!("Сеть настроена (релей {}:{})", active_listen_ip_str, LISTEN_PORT)
+        format!(
+            "Сеть настроена (релей {}:{})",
+            active_listen_ip_str, LISTEN_PORT
+        )
     } else if cfg!(target_os = "macos") {
         "Сеть настроена (/etc/resolver, без фона)".to_string()
     } else if cfg!(target_os = "linux") {
@@ -1247,11 +1250,7 @@ fn relay_returns_address_on(ip: std::net::Ipv4Addr, host: &str, timeout: Duratio
 fn previous_relay_alive(ip: std::net::Ipv4Addr) -> bool {
     relay_ready_on(ip, Duration::from_millis(500))
         && (relay_dns_health_on(ip, Duration::from_millis(300))
-            || relay_returns_address_on(
-                ip,
-                provider::DAILY_CLOUD_CODE,
-                Duration::from_millis(800),
-            ))
+            || relay_returns_address_on(ip, provider::DAILY_CLOUD_CODE, Duration::from_millis(800)))
 }
 
 fn has_usable_a_answer(query: &[u8], reply: &[u8]) -> bool {
@@ -1330,11 +1329,7 @@ impl Port53Preflight {
                     .into(),
             );
         }
-        if self
-            .conflicting_owners
-            .iter()
-            .any(|o| o.is_foreign_ag_dns)
-        {
+        if self.conflicting_owners.iter().any(|o| o.is_foreign_ag_dns) {
             parts.push(
                 "Запущен чужой ag_dns.exe из другой папки — остановите его вручную и повторите настройку"
                     .into(),
@@ -1789,8 +1784,14 @@ mod startup_tests {
 
         let json = preflight.safe_json_summary().to_string();
         assert!(!json.contains("SECRET_USER"), "{json}");
-        assert!(json.contains("\"path_category\":\"user_profile\""), "{json}");
-        assert!(json.contains("\"foreign_127_65_71_1_detected\":true"), "{json}");
+        assert!(
+            json.contains("\"path_category\":\"user_profile\""),
+            "{json}"
+        );
+        assert!(
+            json.contains("\"foreign_127_65_71_1_detected\":true"),
+            "{json}"
+        );
         assert!(json.contains("SharedAccess"), "{json}");
 
         let switched = preflight.switched_notice(std::net::Ipv4Addr::new(127, 0, 0, 54));

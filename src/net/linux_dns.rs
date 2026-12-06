@@ -120,10 +120,15 @@ fn read_plan_cached() -> Result<Option<Arc<Plan>>, String> {
 }
 
 fn validate_servers(servers: &[IpAddr]) -> Result<(), String> {
+    let active_ip = super::relay::listen_ip();
     if servers.is_empty()
         || servers.len() > 16
         || servers.iter().any(|s| {
-            s.to_string() == super::relay::LISTEN_IP || s.is_unspecified() || s.is_multicast()
+            let text = s.to_string();
+            text == active_ip
+                || text == super::relay::LISTEN_IP
+                || s.is_unspecified()
+                || s.is_multicast()
         })
     {
         return Err("Не найдены исходные DNS-серверы Linux; настройки сохранены".into());
@@ -188,7 +193,7 @@ fn file_plan(original: &[u8]) -> Result<Plan, String> {
     let mut servers = Vec::new();
     let mut applied = format!(
         "# ANTIGRAVITY-BYPASS-RUSSIA\nnameserver {}\n",
-        super::relay::LISTEN_IP
+        super::relay::listen_ip()
     );
     for line in text.split_inclusive('\n') {
         let fields: Vec<_> = line
@@ -399,7 +404,8 @@ fn validate_current(plan: &Plan) -> Result<(), String> {
         } => {
             let dns = values("dns", interface)?;
             let current_domains = values("domain", interface)?;
-            if (dns != original_dns(plan) && dns != [super::relay::LISTEN_IP])
+            let is_own_dns = dns.len() == 1 && super::relay::is_relay_listen_ip(&dns[0]);
+            if (dns != original_dns(plan) && !is_own_dns)
                 || (current_domains != *domains
                     && current_domains != routed_domains(domains, *default_route))
             {
@@ -438,7 +444,7 @@ pub fn apply() -> Result<(), String> {
             domains,
             default_route,
         } => {
-            set_values("dns", interface, &[super::relay::LISTEN_IP.into()])?;
+            set_values("dns", interface, &[super::relay::listen_ip()])?;
             if let Err(error) = set_values(
                 "domain",
                 interface,

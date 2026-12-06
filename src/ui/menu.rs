@@ -204,6 +204,8 @@ fn advice_for(cause: &str) -> Option<&'static str> {
         "проверьте ",
         "устраните ",
         "отключите ",
+        "остановите ",
+        "добавьте ",
     ]) {
         return None;
     }
@@ -264,6 +266,8 @@ fn advice_for(cause: &str) -> Option<&'static str> {
             "сеть недоступна",
         ]) {
             "проверьте подключение к интернету. Если включён VPN, временно отключите его и повторите."
+        } else if has(&["заблокирован фаерволом", "wfp"]) {
+            "проверьте правила фаервола/антивируса для ag_dns.exe или временно отключите VPN и повторите."
         } else if has(&["порт 53"]) {
             "системный порт для адресов занят другой программой (VPN, AdGuard или DNS-фильтр). Закройте её и повторите."
         } else if has(&[
@@ -348,6 +352,9 @@ fn print_patch_result(
         Ok(outcome) => {
             let status = match outcome {
                 PatchOutcome::Restored | PatchOutcome::AlreadyStock => "возвращён к исходному",
+                PatchOutcome::SupersededByUpdate => {
+                    "обновлён новой версией; старая запись отката архивирована"
+                }
                 _ => "настроен",
             };
             println!(
@@ -654,7 +661,15 @@ fn patch_installations(steps: &Steps, attempt: &mut AttemptRecorder) -> FileSetu
         );
         return FileSetupOutcome::Stopped;
     }
-    patch_targets(targets, steps, Some(attempt))
+    let dup_cli_warning = crate::core::patcher::duplicate_cli_warning(&targets);
+    let outcome = patch_targets(targets, steps, Some(attempt));
+    if outcome != FileSetupOutcome::Stopped {
+        if let Some(warning) = dup_cli_warning {
+            crate::net::relay::log_event(&warning);
+            println!("  {} {warning}", mark(Tone::Warn));
+        }
+    }
+    outcome
 }
 fn show_result(ok: bool) {
     if ok {
@@ -1001,6 +1016,59 @@ fn check_vpn_before_setup(attempt: &mut AttemptRecorder) -> bool {
             mark(Tone::Warn)
         );
         println!("    Если VPN сейчас не нужен, лучше временно его отключить.\n");
+    }
+    let zapret = crate::net::compatibility::detect_zapret();
+    if zapret.detected() {
+        println!(
+            "  {} Обнаружен запущенный zapret (winws.exe): при обрывах TLS/EOF добавьте домены Google AI в исключения zapret.\n",
+            mark(Tone::Warn)
+        );
+    }
+    let dead_proxies = crate::net::compatibility::detect_dead_local_proxies();
+    if !dead_proxies.is_empty() {
+        println!(
+            "  {} Обнаружены неработающие локальные прокси (могут ломать подключение Antigravity):",
+            mark(Tone::Warn)
+        );
+        for item in &dead_proxies {
+            println!("    {} {}", style::BULLET, item.ui_description());
+        }
+        let has_cleanable = dead_proxies
+            .iter()
+            .any(|item| item.source != crate::net::compatibility::ProxySettingSource::ProcessEnv);
+        if has_cleanable && crate::system::env::args().len() <= 1 {
+            println!();
+            style::menu_item(
+                "1",
+                "Отключить/удалить неработающие прокси (с резервной копией)",
+                Tone::Ok,
+            );
+            style::menu_item("0", "Оставить как есть и продолжить настройку", Tone::Plain);
+            println!();
+            if choose(&["1", "0"]) == "1" {
+                match crate::net::compatibility::cleanup_dead_local_proxies(&dead_proxies) {
+                    Ok(result) => {
+                        for line in &result.cleaned {
+                            println!("  {} {line}", mark(Tone::Ok));
+                        }
+                        for line in &result.skipped {
+                            println!("  {} {line}", mark(Tone::Muted));
+                        }
+                        if let Some(backup) = &result.backup_path {
+                            println!(
+                                "  {} Резервная копия настроек прокси: {}",
+                                mark(Tone::Muted),
+                                display_path(backup)
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        operation_error("Не удалось очистить неработающие прокси", &error);
+                    }
+                }
+            }
+        }
+        println!();
     }
     match crate::net::preflight() {
         Ok(()) => true,
@@ -1719,6 +1787,48 @@ fn diagnostics_overall_ok(
     agent_ok && !relay_failed && !dead_proxy_found && !observation_warning
 }
 
+fn merge_dead_proxy_descriptions(
+    compat: &[crate::net::compatibility::DeadLocalProxy],
+    platform_labels: &[String],
+) -> Vec<String> {
+    let mut lines: Vec<String> = compat
+        .iter()
+        .map(crate::net::compatibility::DeadLocalProxy::ui_description)
+        .collect();
+    for label in platform_labels {
+        let already_covered = compat.iter().any(|item| {
+            let port = item.target.port().to_string();
+            label.contains(&port)
+                && (label
+                    .to_ascii_uppercase()
+                    .contains(&item.key.to_ascii_uppercase())
+                    || (item.source
+                        == crate::net::compatibility::ProxySettingSource::WindowsWinInet
+                        && label.contains("системный прокси")))
+        });
+        if !already_covered {
+            lines.push(label.clone());
+        }
+    }
+    lines
+}
+
+struct LocalDiagnosticsSnapshot {
+    listen_ip: std::net::Ipv4Addr,
+    relay_ok: bool,
+    dns_health_ok: bool,
+    matches_current: Option<bool>,
+    running: Result<bool, String>,
+    foreign_owners: Vec<crate::system::process::UdpPortOwner>,
+    foreign_127_65_71_1: bool,
+    rules: usize,
+    hosts_count: usize,
+    egress: Option<crate::net::egress::Egress>,
+    dead_proxies: Vec<String>,
+    zapret: crate::net::compatibility::ZapretDetection,
+    dup_cli_warning: Option<String>,
+}
+
 pub fn handle_diagnostics() -> bool {
     clear_screen();
     banner();
@@ -1729,31 +1839,74 @@ pub fn handle_diagnostics() -> bool {
     let gemini_job = std::thread::spawn(|| crate::net::health::probe_host("gemini.google.com"));
     let aistudio_job = std::thread::spawn(|| crate::net::health::probe_host("aistudio.google.com"));
     let local_job = std::thread::spawn(|| {
-        let relay_ok = crate::net::relay_ready(std::time::Duration::from_millis(250));
+        let listen_ip = crate::net::relay::listen_ipv4();
+        let relay_ok = crate::net::relay_ready_on(listen_ip, std::time::Duration::from_millis(250));
         let running = crate::system::service::running_state();
-        let owners = if relay_ok {
-            Vec::new()
+        let matches_current = if matches!(running, Ok(true)) || relay_ok {
+            crate::system::service::installed_matches_current()
         } else {
-            crate::system::process::udp_port_owners(
-                crate::net::relay::LISTEN_IP.parse().unwrap(),
+            None
+        };
+        let dns_health_ok = if relay_ok {
+            crate::net::relay_dns_health_on(listen_ip, std::time::Duration::from_millis(500))
+        } else {
+            false
+        };
+        let need_port_53_inspection =
+            !relay_ok || (!dns_health_ok && matches_current != Some(false));
+        let mut foreign_owners = if need_port_53_inspection {
+            crate::system::process::udp_port_owners_detailed(
+                listen_ip,
                 crate::net::relay::LISTEN_PORT,
             )
+            .into_iter()
+            .filter(|owner| !owner.is_our_service)
+            .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        if need_port_53_inspection {
+            for extra in crate::system::process::foreign_ag_dns_processes() {
+                if !foreign_owners.iter().any(|owner| owner.pid == extra.pid) {
+                    foreign_owners.push(extra);
+                }
+            }
+        }
+        let foreign_127_65_71_1 = if need_port_53_inspection {
+            crate::net::probe_foreign_dns_answers(listen_ip, std::time::Duration::from_millis(250))
+                .is_some_and(|addrs| {
+                    addrs.contains(&std::net::IpAddr::V4(crate::net::FOREIGN_AG_DNS_ANSWER))
+                })
+        } else {
+            false
         };
         let (rules, _, _) = crate::net::nrpt::get_nrpt_status_info();
         let hosts_count = crate::net::hosts::owned_entries()
             .ok()
             .map_or(0, |entries| entries.len());
         let egress = crate::net::egress::detect();
-        let dead_proxies = crate::diagnostics::dead_local_proxies();
-        (
+        let dead_compat = crate::net::compatibility::detect_dead_local_proxies();
+        let dead_platform = crate::diagnostics::dead_local_proxies();
+        let dead_proxies = merge_dead_proxy_descriptions(&dead_compat, &dead_platform);
+        let zapret = crate::net::compatibility::detect_zapret();
+        let dup_cli_warning = crate::core::patcher::duplicate_cli_warning(
+            &find_installation_targets(&find_installations()),
+        );
+        LocalDiagnosticsSnapshot {
+            listen_ip,
             relay_ok,
+            dns_health_ok,
+            matches_current,
             running,
-            owners,
+            foreign_owners,
+            foreign_127_65_71_1,
             rules,
             hosts_count,
             egress,
             dead_proxies,
-        )
+            zapret,
+            dup_cli_warning,
+        }
     });
     let reports = {
         let progress = Progress::new();
@@ -1870,36 +2023,104 @@ pub fn handle_diagnostics() -> bool {
         }
     }
 
-    let (relay_ok, running, port_53_owners, rules, hosts_count, egress, dead_proxies) =
-        local_job.join().unwrap_or_else(|_| {
-            (
-                false,
-                Err("ошибка проверки".into()),
-                Vec::new(),
-                0,
-                0,
-                None,
-                Vec::new(),
-            )
+    let local = local_job
+        .join()
+        .unwrap_or_else(|_| LocalDiagnosticsSnapshot {
+            listen_ip: crate::net::relay::listen_ipv4(),
+            relay_ok: false,
+            dns_health_ok: false,
+            matches_current: None,
+            running: Err("ошибка проверки".into()),
+            foreign_owners: Vec::new(),
+            foreign_127_65_71_1: false,
+            rules: 0,
+            hosts_count: 0,
+            egress: None,
+            dead_proxies: Vec::new(),
+            zapret: crate::net::compatibility::ZapretDetection::default(),
+            dup_cli_warning: None,
         });
-    let bypass_configured = rules > 0 || hosts_count > 0;
+    let bypass_configured = local.rules > 0 || local.hosts_count > 0;
+    let owner_labels: Vec<String> = local
+        .foreign_owners
+        .iter()
+        .map(crate::system::process::UdpPortOwner::ui_label)
+        .collect();
     let mut relay_failed = false;
     println!();
-    if relay_ok {
-        println!("  {} Локальный DNS-релей: отвечает", mark(Tone::Ok));
-    } else if matches!(running, Ok(true)) {
-        eprintln!(
-            "  {} Локальный DNS-релей: служба запущена, но не отвечает на порту {} — выполните пункт 1",
-            mark(Tone::Error),
-            crate::net::relay::HEALTH_PORT
-        );
+    if local.relay_ok && (local.dns_health_ok || local.matches_current == Some(false)) {
+        if local.matches_current == Some(false) {
+            println!(
+                "  {} Локальный DNS-релей: отвечает (устаревшая версия — выполните пункт 1)",
+                mark(Tone::Warn)
+            );
+        } else if local.listen_ip.to_string() != crate::net::relay::LISTEN_IP {
+            println!(
+                "  {} Локальный DNS-релей: отвечает ({}:{})",
+                mark(Tone::Ok),
+                local.listen_ip,
+                crate::net::relay::LISTEN_PORT
+            );
+        } else {
+            println!("  {} Локальный DNS-релей: отвечает", mark(Tone::Ok));
+        }
+    } else if local.relay_ok && !local.dns_health_ok {
+        if !owner_labels.is_empty() || local.foreign_127_65_71_1 {
+            let owners_text = if owner_labels.is_empty() {
+                "сторонний DNS (ответ 127.65.71.1)".to_owned()
+            } else {
+                owner_labels.join(", ")
+            };
+            eprintln!(
+                "  {} Локальный DNS-релей: конфликт на порту 53 ({owners_text})",
+                mark(Tone::Error)
+            );
+            if local.foreign_127_65_71_1 {
+                eprintln!(
+                    "    {} обнаружен сторонний обход (127.65.71.1 на порту 53) — остановите его и выберите пункт 1.",
+                    paint(Tone::Accent, "Что сделать:")
+                );
+            }
+        } else {
+            eprintln!(
+                "  {} Локальный DNS-релей: порт готовности {} отвечает, но UDP-порт 53 ({}:53) заблокирован фаерволом, антивирусом или VPN (WFP)",
+                mark(Tone::Error),
+                crate::net::relay::HEALTH_PORT,
+                local.listen_ip
+            );
+        }
         relay_failed = true;
-    } else if !port_53_owners.is_empty() {
+    } else if matches!(local.running, Ok(true)) {
+        if !owner_labels.is_empty() {
+            eprintln!(
+                "  {} Локальный DNS-релей: служба запущена, но не отвечает; порт 53 занят ({})",
+                mark(Tone::Error),
+                owner_labels.join(", ")
+            );
+        } else {
+            eprintln!(
+                "  {} Локальный DNS-релей: служба запущена, но не отвечает на порту {} — выполните пункт 1",
+                mark(Tone::Error),
+                crate::net::relay::HEALTH_PORT
+            );
+        }
+        relay_failed = true;
+    } else if !owner_labels.is_empty() || local.foreign_127_65_71_1 {
+        let owners_text = if owner_labels.is_empty() {
+            "сторонний DNS (ответ 127.65.71.1)".to_owned()
+        } else {
+            owner_labels.join(", ")
+        };
         eprintln!(
-            "  {} Локальный DNS-релей: не отвечает, порт 53 занят ({})",
-            mark(Tone::Error),
-            port_53_owners.join(", ")
+            "  {} Локальный DNS-релей: не отвечает, порт 53 занят ({owners_text})",
+            mark(Tone::Error)
         );
+        if local.foreign_127_65_71_1 {
+            eprintln!(
+                "    {} обнаружен сторонний обход (127.65.71.1 на порту 53) — остановите его и выберите пункт 1.",
+                paint(Tone::Accent, "Что сделать:")
+            );
+        }
         relay_failed = true;
     } else if bypass_configured {
         eprintln!(
@@ -1915,10 +2136,10 @@ pub fn handle_diagnostics() -> bool {
     }
 
     #[cfg(windows)]
-    let vpn_active =
-        crate::net::windows_connect::vpn_present() || egress.as_ref().is_some_and(|e| e.vpn_active);
+    let vpn_active = crate::net::windows_connect::vpn_present()
+        || local.egress.as_ref().is_some_and(|e| e.vpn_active);
     #[cfg(not(windows))]
-    let vpn_active = egress.as_ref().is_some_and(|e| e.vpn_active);
+    let vpn_active = local.egress.as_ref().is_some_and(|e| e.vpn_active);
     if vpn_active {
         println!(
             "  {} Активен VPN — он может перехватывать DNS или маршруты обхода.",
@@ -1928,17 +2149,41 @@ pub fn handle_diagnostics() -> bool {
         println!("  {} VPN: не обнаружен", mark(Tone::Muted));
     }
 
-    let dead_proxy_found = !dead_proxies.is_empty();
+    if local.zapret.detected() {
+        let tls_error = reports
+            .iter()
+            .chain([&gemini_report, &aistudio_report])
+            .find_map(|report| {
+                report
+                    .error
+                    .as_deref()
+                    .filter(|err| crate::net::compatibility::is_tls_or_eof_error(err))
+            });
+        if let Some(warning) =
+            tls_error.and_then(crate::net::compatibility::zapret_conflict_warning)
+        {
+            println!("  {} {warning}", mark(Tone::Warn));
+        } else {
+            println!(
+                "  {} Обнаружен zapret (winws.exe): при обрывах TLS/EOF добавьте домены Google AI в исключения zapret.",
+                mark(Tone::Warn)
+            );
+        }
+    }
+
+    let dead_proxy_found = !local.dead_proxies.is_empty();
     if dead_proxy_found {
+        for line in &local.dead_proxies {
+            eprintln!("  {} {line}", mark(Tone::Error));
+        }
         eprintln!(
-            "  {} Обнаружен неработающий локальный прокси: {}",
-            mark(Tone::Error),
-            dead_proxies.join(", ")
-        );
-        eprintln!(
-            "    {} отключите остаточный прокси в системе/окружении и повторите.",
+            "    {} отключите остаточный прокси в системе/окружении или запустите пункт 1 для безопасной очистки с резервной копией.",
             paint(Tone::Accent, "Что сделать:")
         );
+    }
+
+    if let Some(warning) = &local.dup_cli_warning {
+        println!("  {} {warning}", mark(Tone::Warn));
     }
 
     println!("\n  Проверена только связь с серверами. Работает ли модель в вашем аккаунте,");
@@ -1974,7 +2219,12 @@ pub fn handle_diagnostics() -> bool {
         "System DoH disabled: {}",
         crate::net::doh::is_doh_disabled()
     ));
-    crate::net::relay::log_event(&format!("VPN active: {vpn_active}"));
+    crate::net::relay::log_event(&format!(
+        "VPN active: {vpn_active}; relay listen_ip: {}; dns_health_ok: {}; zapret: {}",
+        local.listen_ip,
+        local.dns_health_ok,
+        local.zapret.detected()
+    ));
     let ok = diagnostics_overall_ok(
         agent_ok,
         relay_failed,
@@ -2138,6 +2388,57 @@ mod diagnostics_ui_tests {
         }
         assert!(report_stop_warning(State::NoRecentEvents).is_none());
         assert!(model_explanation(State::NoRecentEvents).is_none());
+    }
+
+    #[test]
+    fn merge_dead_proxy_descriptions_deduplicates_overlapping_sources() {
+        use crate::net::compatibility::{DeadLocalProxy, ProxySettingSource};
+        use std::net::{Ipv4Addr, SocketAddr};
+
+        let compat = vec![
+            DeadLocalProxy {
+                source: ProxySettingSource::ProcessEnv,
+                key: "HTTPS_PROXY".into(),
+                target: SocketAddr::from((Ipv4Addr::LOCALHOST, 53129)),
+                raw_value: "http://127.0.0.1:53129".into(),
+                file_path: None,
+                product: None,
+            },
+            DeadLocalProxy {
+                source: ProxySettingSource::WindowsWinInet,
+                key: "ProxyServer".into(),
+                target: SocketAddr::from((Ipv4Addr::LOCALHOST, 7890)),
+                raw_value: "127.0.0.1:7890".into(),
+                file_path: None,
+                product: None,
+            },
+        ];
+        let platform = vec![
+            "HTTPS_PROXY=127.0.0.1:53129".to_owned(),
+            "системный прокси 127.0.0.1:7890".to_owned(),
+            "системный прокси 127.0.0.1:9999".to_owned(),
+        ];
+        let merged = merge_dead_proxy_descriptions(&compat, &platform);
+        assert_eq!(merged.len(), 3);
+        assert!(merged[0].contains("HTTPS_PROXY") && merged[0].contains("53129"));
+        assert!(merged[1].contains("WinINET") && merged[1].contains("7890"));
+        assert_eq!(merged[2], "системный прокси 127.0.0.1:9999");
+    }
+
+    #[test]
+    fn advice_for_distinguishes_wfp_block_and_self_explanatory_conflicts() {
+        let wfp = advice_for(
+            "Локальный UDP-порт 53 службы (127.0.0.53:53) заблокирован фаерволом, антивирусом или VPN (WFP)",
+        );
+        assert!(wfp.unwrap().contains("фаервола"));
+        assert_eq!(
+            advice_for("Обрыв TLS. Добавьте домены Google AI / IP релеев в исключения zapret"),
+            None
+        );
+        assert_eq!(
+            advice_for("Запущен чужой ag_dns.exe — остановите его вручную"),
+            None
+        );
     }
 }
 

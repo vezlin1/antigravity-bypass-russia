@@ -213,12 +213,21 @@ fn version_text(value: &str) -> Option<String> {
 }
 
 fn installations() -> Value {
-    installations_for(detector::find_installations_with_sources())
+    installations_for_with(detector::find_installations_with_sources(), true)
 }
 
+#[cfg(test)]
 fn installations_for(roots: Vec<(PathBuf, detector::DiscoverySource)>) -> Value {
+    installations_for_with(roots, false)
+}
+
+fn installations_for_with(
+    roots: Vec<(PathBuf, detector::DiscoverySource)>,
+    include_path_clis: bool,
+) -> Value {
     const MAX_TARGET_INSPECT_BYTES: u64 = 256 * 1024 * 1024;
     let mut seen = BTreeSet::new();
+    let mut all_targets = Vec::new();
     let mut result = Vec::new();
     for (root, source) in roots.into_iter().take(64) {
         let mut versions = BTreeSet::new();
@@ -256,6 +265,7 @@ fn installations_for(roots: Vec<(PathBuf, detector::DiscoverySource)>) -> Value 
             if !seen.insert(dedup_key) {
                 continue;
             }
+            all_targets.push(target.clone());
             let size = fs::metadata(&target.path).ok().map(|m| m.len());
             let inspected = size.is_some_and(|n| n <= MAX_TARGET_INSPECT_BYTES);
             if inspected && target.kind == detector::TargetKind::IdeAsar {
@@ -283,6 +293,14 @@ fn installations_for(roots: Vec<(PathBuf, detector::DiscoverySource)>) -> Value 
                 json!(binary_architecture(&target.path)),
             );
             entry.insert("patch_state".into(), json!(state));
+            if let Some(info) = &inspection {
+                if let Some(has_reset) = info.has_reset_tier_anchor {
+                    entry.insert("has_reset_tier_anchor".into(), json!(has_reset));
+                }
+                if let Some(has_internal) = info.has_google_internal_anchor {
+                    entry.insert("has_google_internal_anchor".into(), json!(has_internal));
+                }
+            }
             if needs_identity {
                 if let Some(name) = attempt::safe_file_name(&target.path) {
                     entry.insert("file_name".into(), json!(name));
@@ -329,7 +347,18 @@ fn installations_for(roots: Vec<(PathBuf, detector::DiscoverySource)>) -> Value 
             }));
         }
     }
-    json!({"status": "ok", "installations": result, "paths": "omitted", "discovery": "standard locations and PATH"})
+    let duplicate_cli_count = if include_path_clis {
+        patcher::duplicate_cli_count(&all_targets)
+    } else {
+        detector::duplicate_cli_targets(&all_targets).len()
+    };
+    json!({
+        "status": "ok",
+        "installations": result,
+        "duplicate_cli_count": duplicate_cli_count,
+        "paths": "omitted",
+        "discovery": "standard locations and PATH"
+    })
 }
 
 fn binary_architecture(path: &Path) -> Option<&'static str> {
@@ -409,6 +438,7 @@ fn service_summary() -> Value {
         "query_status": if registered.is_ok() && running.is_ok() { "ok" } else { "partial" },
         "registered": registered.ok(),
         "process_detected": running.ok(),
+        "relay_listen_ip": net::relay::listen_ip(),
         "installed_binary_sha256": installed,
         "current_binary_sha256": current,
         "installed_matches_current": same,
@@ -492,10 +522,11 @@ fn relay_probe(port: u16) -> Value {
     } else {
         "cloudcode-pa.googleapis.com"
     };
+    let listen_ip = net::relay::listen_ipv4();
     let query = net::client::build_query(name, 0xD154);
     let reply = net::client::query_raw_to(
         &query,
-        std::net::SocketAddrV4::new(net::relay::LISTEN_IP.parse().unwrap(), port),
+        std::net::SocketAddrV4::new(listen_ip, port),
         0,
         Duration::from_millis(if port == net::relay::HEALTH_PORT {
             800
@@ -506,6 +537,7 @@ fn relay_probe(port: u16) -> Value {
     match reply {
         Ok(bytes) => {
             json!({"status": if net::client::is_successful_response(&bytes) { "responding" } else { "dns_error" },
+            "listen_ip": listen_ip.to_string(),
             "rcode": bytes.get(3).map(|b| b & 15), "name": name, "answers": net::client::answer_addrs(&bytes)})
         }
         Err(_) => unavailable("no_response"),
@@ -586,8 +618,25 @@ pub fn collect() -> Value {
             Box::new(|| relay_probe(net::relay::LISTEN_PORT)),
         ),
         (
+            "relay_dns_health".into(),
+            Box::new(|| {
+                let listen_ip = net::relay::listen_ipv4();
+                let ok = net::relay_dns_health_on(listen_ip, Duration::from_millis(800));
+                json!({
+                    "status": if ok { "responding" } else { "no_response" },
+                    "listen_ip": listen_ip.to_string(),
+                    "port": net::relay::LISTEN_PORT,
+                    "name": net::relay::HEALTH_NAME
+                })
+            }),
+        ),
+        (
             "relay_health_port".into(),
             Box::new(|| relay_probe(net::relay::HEALTH_PORT)),
+        ),
+        (
+            "zapret".into(),
+            Box::new(|| serde_json::to_value(net::compatibility::detect_zapret()).unwrap()),
         ),
     ];
     for host in net::provider::NRPT_AGENT
@@ -615,15 +664,59 @@ pub fn collect() -> Value {
     if let Some(map) = checks.as_object_mut() {
         let mut dns_port = map.get("relay_dns_port").cloned().unwrap_or(Value::Null);
         let health_port = map.get("relay_health_port").cloned().unwrap_or(Value::Null);
+        let dns_health_ok = map
+            .get("relay_dns_health")
+            .and_then(|v| v["status"].as_str())
+            .map(|status| status == "responding");
+        let foreign_127_65_71_1 = dns_port["answers"].as_array().is_some_and(|answers| {
+            let marker = net::FOREIGN_AG_DNS_ANSWER.to_string();
+            answers.iter().any(|v| v.as_str() == Some(marker.as_str()))
+        });
         if let Some(service) = map.get_mut("service") {
             finalize_service_check(service, &mut dns_port, &health_port);
-            if service["foreign_dns_on_port_53"] == true {
-                let owners = system::process::udp_port_owners(
-                    net::relay::LISTEN_IP.parse().unwrap(),
-                    net::relay::LISTEN_PORT,
-                );
+            if let Some(ok) = dns_health_ok {
+                if let Some(obj) = service.as_object_mut() {
+                    obj.insert("dns_port_health_ok".into(), json!(ok));
+                }
+            }
+            if foreign_127_65_71_1 {
+                if let Some(obj) = service.as_object_mut() {
+                    obj.insert("foreign_127_65_71_1_detected".into(), json!(true));
+                }
+            }
+            let foreign_dns = service["foreign_dns_on_port_53"] == true;
+            let inspect_owners = foreign_dns
+                || (service["dns_port_responding"] == false
+                    && service["status"].as_str() != Some("not_installed"));
+            if inspect_owners {
+                let listen_ip = net::relay::listen_ipv4();
+                let mut detailed =
+                    system::process::udp_port_owners_detailed(listen_ip, net::relay::LISTEN_PORT);
+                for extra in system::process::foreign_ag_dns_processes() {
+                    if !detailed.iter().any(|owner| owner.pid == extra.pid) {
+                        detailed.push(extra);
+                    }
+                }
+                let mut owners = Vec::new();
+                for owner in &detailed {
+                    let label = owner.safe_label();
+                    if !owners.contains(&label) {
+                        owners.push(label);
+                    }
+                }
+                let owners_meta: Vec<_> = detailed
+                    .iter()
+                    .map(system::process::UdpPortOwner::safe_json_summary)
+                    .collect();
+                let has_foreign_ag_dns = detailed.iter().any(|owner| owner.is_foreign_ag_dns);
                 if let Some(service) = service.as_object_mut() {
-                    service.insert("port_53_owners".into(), json!(owners));
+                    if foreign_dns || !owners.is_empty() {
+                        service.insert("port_53_owners".into(), json!(owners));
+                        service.insert("port_53_owners_meta".into(), json!(owners_meta));
+                    }
+                    if has_foreign_ag_dns {
+                        service.insert("foreign_ag_dns_detected".into(), json!(true));
+                    }
                 }
             }
         }
@@ -954,5 +1047,115 @@ mod tests {
         assert_eq!(target["reason"], "profile_mismatch");
         assert_eq!(target["match_counts"]["matches"], 0);
         assert_eq!(target["sha256"].as_str().unwrap().len(), 64);
+    }
+
+    #[test]
+    fn installations_report_emits_js_anchors_and_duplicate_cli_count_without_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let ide_root = dir.path().join("SECRET_IDE_ROOT");
+        let ext_dir = ide_root.join("dist");
+        fs::create_dir_all(&ext_dir).unwrap();
+        fs::write(
+            ext_dir.join("extension.js"),
+            b"console.log('unrelated extension');",
+        )
+        .unwrap();
+        let out_dir = ide_root.join("resources/app/out");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(
+            out_dir.join("main.js"),
+            b"function f(u){u.resetIsTierGCPTos(u.isGoogleInternal)}",
+        )
+        .unwrap();
+
+        let go_pe = |tag: u8| {
+            let mut data = vec![0u8; 1024];
+            data[..2].copy_from_slice(b"MZ");
+            data[60..64].copy_from_slice(&128u32.to_le_bytes());
+            data[128..132].copy_from_slice(b"PE\0\0");
+            for (offset, value) in [(132, 0x8664u16), (134, 1), (148, 240), (152, 0x20b)] {
+                data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+            }
+            data[392..400].copy_from_slice(b".data\0\0\0");
+            for (offset, value) in [(400, 512u32), (404, 0x1000), (408, 512), (412, 512)] {
+                data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            data[512..526].copy_from_slice(b"\xff Go buildinf:");
+            data[526] = 8;
+            data[527] = 2;
+            data[528] = tag;
+            data
+        };
+        let cli_a = dir.path().join("SECRET_CLI_A");
+        let cli_b = dir.path().join("SECRET_CLI_B");
+        fs::create_dir_all(&cli_a).unwrap();
+        fs::create_dir_all(&cli_b).unwrap();
+        fs::write(cli_a.join("agy.exe"), go_pe(1)).unwrap();
+        fs::write(cli_b.join("agy.exe"), go_pe(2)).unwrap();
+
+        let report = installations_for(vec![
+            (ide_root, detector::DiscoverySource::Standard),
+            (cli_a, detector::DiscoverySource::Standard),
+            (cli_b, detector::DiscoverySource::Path),
+        ]);
+        let serialized = report.to_string();
+        assert!(!serialized.contains("SECRET"), "leaked path: {serialized}");
+        assert_eq!(report["duplicate_cli_count"], 2);
+
+        let ide_targets = report["installations"][0]["targets"].as_array().unwrap();
+        let ext = ide_targets
+            .iter()
+            .find(|t| t["file_name"] == "extension.js")
+            .unwrap();
+        assert_eq!(ext["has_reset_tier_anchor"], false);
+        assert_eq!(ext["has_google_internal_anchor"], false);
+        let main = ide_targets
+            .iter()
+            .find(|t| t["component"] == "IdeMainJs" && t["file_name"] != "extension.js")
+            .unwrap();
+        assert_eq!(main["has_reset_tier_anchor"], true);
+        assert_eq!(main["has_google_internal_anchor"], true);
+    }
+
+    #[test]
+    fn port_53_meta_dead_proxy_and_zapret_summaries_preserve_privacy() {
+        let owner = system::process::UdpPortOwner {
+            pid: 4242,
+            name: "ag_dns.exe".into(),
+            bind_addr: Ipv4Addr::new(127, 0, 0, 53),
+            executable_path: Some(PathBuf::from(r"C:\Users\SECRET_USER\Desktop\ag_dns.exe")),
+            is_our_service: false,
+            is_foreign_ag_dns: true,
+            windows_services: vec!["SharedAccess".into()],
+            path_category: "user_profile",
+        };
+        let proxy = net::compatibility::DeadLocalProxy {
+            source: net::compatibility::ProxySettingSource::IdeSettingsJson,
+            key: "jetski.cloudCodeUrl".into(),
+            target: SocketAddr::from((Ipv4Addr::LOCALHOST, 8585)),
+            raw_value: "http://SECRET_USER:SECRET_PASS@127.0.0.1:8585".into(),
+            file_path: Some(PathBuf::from(
+                r"C:\Users\SECRET_USER\AppData\Roaming\Antigravity\User\settings.json",
+            )),
+            product: Some("Antigravity".into()),
+        };
+        let zapret = net::compatibility::ZapretDetection {
+            winws_running: true,
+            windivert_service_active: true,
+            zapret_service_active: false,
+        };
+        let exported = json!({
+            "owner_label": owner.safe_label(),
+            "owner_meta": owner.safe_json_summary(),
+            "dead_proxy": proxy.safe_summary(),
+            "zapret": zapret,
+        });
+        let text = exported.to_string();
+        assert!(!text.contains("SECRET"), "leaked secret in {text}");
+        assert_eq!(exported["owner_meta"]["path_category"], "user_profile");
+        assert_eq!(exported["owner_meta"]["is_foreign_ag_dns"], true);
+        assert_eq!(exported["dead_proxy"]["loopback_port"], 8585);
+        assert_eq!(exported["dead_proxy"]["product"], "Antigravity");
+        assert_eq!(exported["zapret"]["winws_running"], true);
     }
 }

@@ -703,13 +703,25 @@ pub(super) fn proxy_environment() -> Value {
     let env_vars = env_proxy_entries();
     let cloud_code_url = std::env::var("CLOUD_CODE_URL").ok();
     let system_proxy = system_proxy_raw();
-    summarize_proxy_environment(
+    let (mut report, _) = summarize_proxy_environment(
         &env_vars,
         cloud_code_url.as_deref(),
         system_proxy,
         probe_loopback_port,
-    )
-    .0
+    );
+    let compat_dead = net::compatibility::detect_dead_local_proxies_safe();
+    if let Some(map) = report.as_object_mut() {
+        let already_dead = map
+            .get("dead_local_proxy_detected")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        map.insert(
+            "dead_local_proxy_detected".into(),
+            json!(already_dead || !compat_dead.is_empty()),
+        );
+        map.insert("dead_local_proxies".into(), json!(compat_dead));
+    }
+    report
 }
 
 pub(super) fn dead_local_proxies() -> Vec<String> {

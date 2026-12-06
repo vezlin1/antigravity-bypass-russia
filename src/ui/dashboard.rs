@@ -130,9 +130,22 @@ pub fn print_dashboard() {
     let primary_skipped_complete = hosts_entries.as_deref().is_some_and(|entries| {
         hosts_complete_without_primary(entries, crate::diagnostics::daily_endpoint_configured())
     });
+    let matches_current = if matches!(running, Ok(true)) {
+        crate::system::service::installed_matches_current()
+    } else {
+        None
+    };
     let should_probe_relay =
         matches!(running, Ok(true)) || rules > 0 || hosts_count.is_some_and(|count| count > 0);
-    let relay_ok = should_probe_relay.then(|| crate::net::relay_ready(Duration::from_millis(150)));
+    let relay_ok = should_probe_relay.then(|| {
+        let listen_ip = crate::net::relay::listen_ipv4();
+        let health_ok = crate::net::relay_ready_on(listen_ip, Duration::from_millis(150));
+        if health_ok && matches_current == Some(true) {
+            crate::net::relay_dns_health_on(listen_ip, Duration::from_millis(150))
+        } else {
+            health_ok
+        }
+    });
     let status = get_quick_status();
     let problem_files = problematic_target_files(&status);
     let cli = if status.cli_status.is_none() && !status.cli_launchers.is_empty() {
@@ -154,11 +167,6 @@ pub fn print_dashboard() {
         primary_skipped_complete,
         relay_ok,
     );
-    let matches_current = if matches!(running, Ok(true)) {
-        crate::system::service::installed_matches_current()
-    } else {
-        None
-    };
     let service = service_status(
         running.ok(),
         matches_current,

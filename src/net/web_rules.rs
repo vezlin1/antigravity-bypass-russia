@@ -189,8 +189,8 @@ mod tests {
                 .map(|(_, servers)| servers.clone())
         };
         assert_eq!(
-            servers(&with_relay, "gemini.google.com").as_deref(),
-            Some(super::super::LISTEN_IP)
+            servers(&with_relay, "gemini.google.com"),
+            Some(relay::listen_ip())
         );
         // Without the relay the web domains have no server: the planner skips
         // them and reconciliation removes the old ones, leaving them to the VPN.

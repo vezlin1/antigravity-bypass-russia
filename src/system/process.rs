@@ -784,8 +784,7 @@ pub fn foreign_ag_dns_processes() -> Vec<UdpPortOwner> {
             if !name.eq_ignore_ascii_case(expected_name) {
                 continue;
             }
-            if exe == our_exe
-                || exe.to_string_lossy() == format!("{} (deleted)", our_exe.display())
+            if exe == our_exe || exe.to_string_lossy() == format!("{} (deleted)", our_exe.display())
             {
                 continue;
             }
@@ -831,9 +830,7 @@ pub fn udp_port_owners_detailed(address: std::net::Ipv4Addr, port: u16) -> Vec<U
         crate::system::command::output("lsof", ["-nP", &format!("-iUDP:{port}"), "-Fpcn"])
             .ok()
             .filter(|out| out.status.success())
-            .map(|out| {
-                parse_lsof_udp_owners(&String::from_utf8_lossy(&out.stdout), address, port)
-            })
+            .map(|out| parse_lsof_udp_owners(&String::from_utf8_lossy(&out.stdout), address, port))
             .unwrap_or_default()
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
@@ -848,6 +845,7 @@ pub fn udp_port_owners_detailed(address: std::net::Ipv4Addr, port: u16) -> Vec<U
 /// the local DNS relay (AdGuard, VPN DNS filters, dnsmasq…). Best effort:
 /// an empty list means the owner could not be determined.
 /// Returns privacy-safe labels only (safe for public `diagnostics.json`).
+#[allow(dead_code)]
 pub fn udp_port_owners(address: std::net::Ipv4Addr, port: u16) -> Vec<String> {
     let detailed = udp_port_owners_detailed(address, port);
     let mut owners = Vec::new();
@@ -932,10 +930,7 @@ mod windows_scm {
             service_name: *const u16,
             desired_access: u32,
         ) -> *mut c_void;
-        fn QueryServiceStatus(
-            service: *mut c_void,
-            service_status: *mut ServiceStatus,
-        ) -> i32;
+        fn QueryServiceStatus(service: *mut c_void, service_status: *mut ServiceStatus) -> i32;
         fn EnumServicesStatusExW(
             sc_manager: *mut c_void,
             info_level: u32,
@@ -1031,8 +1026,7 @@ mod windows_scm {
         {
             return map;
         }
-        let max_entries =
-            (buffer.len() * 8) / std::mem::size_of::<EnumServiceStatusProcessW>();
+        let max_entries = (buffer.len() * 8) / std::mem::size_of::<EnumServiceStatusProcessW>();
         let entries = unsafe {
             std::slice::from_raw_parts(
                 buffer.as_ptr().cast::<EnumServiceStatusProcessW>(),
@@ -1047,7 +1041,10 @@ mod windows_scm {
             let name = unsafe { read_wide_z(entry.lp_service_name) };
             if !name.is_empty() {
                 let list = map.entry(pid).or_default();
-                if !list.iter().any(|existing| existing.eq_ignore_ascii_case(&name)) {
+                if !list
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&name))
+                {
                     list.push(name);
                 }
             }
@@ -1082,10 +1079,7 @@ pub fn windows_service_active(service_name: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn windows_udp_owners_detailed(
-    address: std::net::Ipv4Addr,
-    port: u16,
-) -> Vec<UdpPortOwner> {
+fn windows_udp_owners_detailed(address: std::net::Ipv4Addr, port: u16) -> Vec<UdpPortOwner> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetExtendedUdpTable, MIB_UDPROW_OWNER_PID, UDP_TABLE_OWNER_PID,
     };
@@ -1274,11 +1268,7 @@ fn parse_ss_owners(text: &str, address: std::net::Ipv4Addr, port: u16) -> Vec<St
 
 /// Parses `lsof -nP -iUDP:<port> -Fpcn` records on macOS.
 #[cfg(any(target_os = "macos", test))]
-fn parse_lsof_udp_owners(
-    text: &str,
-    address: std::net::Ipv4Addr,
-    port: u16,
-) -> Vec<UdpPortOwner> {
+fn parse_lsof_udp_owners(text: &str, address: std::net::Ipv4Addr, port: u16) -> Vec<UdpPortOwner> {
     let mut owners = Vec::new();
     let mut cur_pid: Option<u32> = None;
     let mut cur_name = String::new();
@@ -1370,11 +1360,19 @@ mod port_owner_tests {
         let category = classify_path_category(Some(&foreign_path), our_exe);
         assert_eq!(category, "user_profile");
         assert_eq!(
-            classify_path_category(Some(std::path::Path::new(r"C:\Windows\System32\svchost.exe")), our_exe),
+            classify_path_category(
+                Some(std::path::Path::new(r"C:\Windows\System32\svchost.exe")),
+                our_exe
+            ),
             "windows_system"
         );
         assert_eq!(
-            classify_path_category(Some(std::path::Path::new(r"C:\Program Files\AdGuard\AdGuardSvc.exe")), our_exe),
+            classify_path_category(
+                Some(std::path::Path::new(
+                    r"C:\Program Files\AdGuard\AdGuardSvc.exe"
+                )),
+                our_exe
+            ),
             "program_files"
         );
 
@@ -1409,7 +1407,10 @@ mod port_owner_tests {
             windows_services: vec!["SharedAccess".into()],
             path_category: "windows_system",
         };
-        assert_eq!(svchost.safe_label(), "svchost.exe [SharedAccess] (PID 3168)");
+        assert_eq!(
+            svchost.safe_label(),
+            "svchost.exe [SharedAccess] (PID 3168)"
+        );
         assert!(svchost.ui_label().contains("ICS"));
     }
 
@@ -1426,14 +1427,20 @@ mod port_owner_tests {
     #[test]
     fn windows_scm_enumerates_running_services() {
         let services = windows_scm::active_services_by_pid();
-        assert!(!services.is_empty(), "expected at least one running Windows service");
+        assert!(
+            !services.is_empty(),
+            "expected at least one running Windows service"
+        );
         // Dnscache or EventLog runs on standard Windows installations.
         let any_known = services.values().flatten().any(|name| {
             name.eq_ignore_ascii_case("Dnscache")
                 || name.eq_ignore_ascii_case("EventLog")
                 || name.eq_ignore_ascii_case("RpcSs")
         });
-        assert!(any_known, "expected core Windows services in SCM enumeration");
+        assert!(
+            any_known,
+            "expected core Windows services in SCM enumeration"
+        );
     }
 
     #[cfg(windows)]
