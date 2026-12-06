@@ -182,6 +182,32 @@ fn owned_application(executable: &std::path::Path, paths: &[PathBuf]) -> bool {
     paths.iter().any(|p| normalize(p).starts_with(&prefix))
 }
 
+#[cfg(windows)]
+fn format_rm_holders(
+    entries: &[windows_sys::Win32::System::RestartManager::RM_PROCESS_INFO],
+    own_pid: u32,
+) -> Vec<String> {
+    let mut result: Vec<_> = entries
+        .iter()
+        .filter(|p| p.Process.dwProcessId != own_pid)
+        .map(|p| {
+            let length = p
+                .strAppName
+                .iter()
+                .position(|c| *c == 0)
+                .unwrap_or(p.strAppName.len());
+            format!(
+                "{} (PID {})",
+                String::from_utf16_lossy(&p.strAppName[..length]),
+                p.Process.dwProcessId
+            )
+        })
+        .collect();
+    result.sort();
+    result.dedup();
+    result
+}
+
 fn query(paths: &[PathBuf]) -> Result<Vec<String>, String> {
     #[cfg(windows)]
     {
@@ -243,25 +269,10 @@ fn query(paths: &[PathBuf]) -> Result<Vec<String>, String> {
                 )
             };
             if code == 0 {
-                let mut result: Vec<_> = entries
-                    .iter()
-                    .take(count as usize)
-                    .map(|p| {
-                        let length = p
-                            .strAppName
-                            .iter()
-                            .position(|c| *c == 0)
-                            .unwrap_or(p.strAppName.len());
-                        format!(
-                            "{} (PID {})",
-                            String::from_utf16_lossy(&p.strAppName[..length]),
-                            p.Process.dwProcessId
-                        )
-                    })
-                    .collect();
-                result.sort();
-                result.dedup();
-                return Ok(result);
+                return Ok(format_rm_holders(
+                    &entries[..count as usize],
+                    std::process::id(),
+                ));
             }
             if code != ERROR_MORE_DATA || needed > 4096 {
                 return Err(format!("Проверка занятых файлов: {code}"));
@@ -864,12 +875,92 @@ class P { static void Main(string[] args) { File.WriteAllText(args[0], "ready");
         assert!(children[3].0.try_wait().unwrap().is_none());
     }
     #[test]
+    #[ignore = "launched only by Windows file-holder regression tests"]
+    fn hold_file_fixture_win() {
+        let _file = std::fs::File::open(std::env::var_os("ABR_TEST_LOCK_FILE").unwrap()).unwrap();
+        std::fs::write(std::env::var_os("ABR_TEST_LOCK_READY").unwrap(), b"ready").unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
+
+    fn spawn_file_holder(target: &std::path::Path, ready: &std::path::Path) -> std::process::Child {
+        use std::os::windows::process::CommandExt;
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .creation_flags(0x08000000)
+            .args([
+                "--exact",
+                "system::file_lock::tests::hold_file_fixture_win",
+                "--ignored",
+            ])
+            .env("ABR_TEST_LOCK_FILE", target)
+            .env("ABR_TEST_LOCK_READY", ready)
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(ready.exists(), "Windows file-holder fixture did not become ready");
+        child
+    }
+
+    #[test]
+    fn restart_manager_excludes_own_pid_and_keeps_other_holders() {
+        use windows_sys::Win32::System::RestartManager::RM_PROCESS_INFO;
+        let make_entry = |name: &str, pid: u32| {
+            let mut info: RM_PROCESS_INFO = unsafe { std::mem::zeroed() };
+            info.Process.dwProcessId = pid;
+            for (dst, src) in info.strAppName.iter_mut().zip(name.encode_utf16()) {
+                *dst = src;
+            }
+            info
+        };
+        let own = std::process::id();
+        let other = own.wrapping_add(1000).max(1);
+        let entries = [
+            make_entry("antigravity-bypass-windows.exe", own),
+            make_entry("antigravity-bypass-windows.exe", other),
+            make_entry("OtherApp", other),
+            make_entry("OtherApp", other),
+        ];
+        let holders = super::format_rm_holders(&entries, own);
+        assert_eq!(
+            holders,
+            vec![
+                format!("OtherApp (PID {other})"),
+                format!("antigravity-bypass-windows.exe (PID {other})"),
+            ]
+        );
+        // Live Restart Manager query on current_exe must not report our own PID (#88).
+        let live = super::holders(&[std::env::current_exe().unwrap()]).unwrap();
+        assert!(
+            !live
+                .iter()
+                .any(|s| s.contains(&format!("PID {}", std::process::id()))),
+            "{live:?}"
+        );
+    }
+
+    #[test]
     fn automatic_close_refuses_unrelated_process_without_stopping_it() {
-        assert!(super::close_application(&[std::env::current_exe().unwrap()]).is_err());
-        assert!(super::holders(&[std::env::current_exe().unwrap()])
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("held.bin");
+        let ready = dir.path().join("ready");
+        std::fs::write(&target, b"locked").unwrap();
+        struct Guard(std::process::Child);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut child = Guard(spawn_file_holder(&target, &ready));
+        let child_pid = child.0.id();
+        assert!(super::holders(std::slice::from_ref(&target))
             .unwrap()
             .iter()
-            .any(|s| s.contains(&format!("PID {}", std::process::id()))));
+            .any(|s| s.contains(&format!("PID {child_pid}"))));
+        assert!(super::close_application(&[target]).is_err());
+        assert!(child.0.try_wait().unwrap().is_none());
     }
     #[test]
     fn shutdown_scope_excludes_other_editors_and_similar_directories() {
@@ -897,10 +988,25 @@ class P { static void Main(string[] args) { File.WriteAllText(args[0], "ready");
         ));
     }
     #[test]
-    fn identifies_running_executable_without_terminating_it() {
-        let list = super::holders(&[std::env::current_exe().unwrap()]).unwrap();
-        assert!(list
-            .iter()
-            .any(|s| s.contains(&format!("PID {}", std::process::id()))));
+    fn identifies_running_other_process_without_terminating_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("held.bin");
+        let ready = dir.path().join("ready");
+        std::fs::write(&target, b"locked").unwrap();
+        struct Guard(std::process::Child);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut child = Guard(spawn_file_holder(&target, &ready));
+        let child_pid = child.0.id();
+        let list = super::holders(&[target]).unwrap();
+        assert!(
+            list.iter().any(|s| s.contains(&format!("PID {child_pid}"))),
+            "{list:?}"
+        );
+        assert!(child.0.try_wait().unwrap().is_none());
     }
 }

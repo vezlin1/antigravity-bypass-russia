@@ -18,13 +18,103 @@ fn read_paths(settings: &Path) -> Result<Vec<PathBuf>, String> {
     }
 }
 
-/// Saved paths, including ones no longer on disk.
+/// Saved paths, including ones no longer on disk. Auto-prunes any previously
+/// saved self-binary entries so broken configurations (#88) self-heal.
 pub fn saved() -> Vec<PathBuf> {
-    read_paths(&settings_path())
-        .unwrap_or_default()
+    saved_from(&settings_path())
+}
+
+fn saved_from(settings: &Path) -> Vec<PathBuf> {
+    let Ok(paths) = read_paths(settings) else {
+        return Vec::new();
+    };
+    let mut pruned = false;
+    let mut kept_on_disk = Vec::with_capacity(paths.len());
+    for path in paths {
+        if is_self_binary(&path) {
+            pruned = true;
+        } else {
+            kept_on_disk.push(path);
+        }
+    }
+    if pruned {
+        if let Ok(bytes) = serde_json::to_vec_pretty(&kept_on_disk) {
+            let _ = robust_write_file(settings, &bytes);
+        }
+    }
+    kept_on_disk
         .into_iter()
         .filter(|path| path.is_absolute() && !is_gemini_desktop(path))
         .collect()
+}
+
+fn normalize_exe_path(path: &Path) -> String {
+    let text = crate::system::env::display_path(path);
+    #[cfg(windows)]
+    {
+        text.replace('/', "\\").to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        text
+    }
+}
+
+fn same_exe_path(left: &Path, right: &Path) -> bool {
+    if normalize_exe_path(left) == normalize_exe_path(right) {
+        return true;
+    }
+    if let (Ok(a), Ok(b)) = (fs::canonicalize(left), fs::canonicalize(right)) {
+        if normalize_exe_path(&a) == normalize_exe_path(&b) {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (fs::metadata(left), fs::metadata(right)) {
+            if a.dev() == b.dev() && a.ino() == b.ino() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_self_binary_name(path: &Path) -> bool {
+    if path.is_dir() {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("antigravity-bypass")
+        || matches!(
+            lower.as_str(),
+            "ag-bypass" | "ag-bypass.exe" | "ag_dns" | "ag_dns.exe"
+        )
+}
+
+pub(crate) fn is_self_binary(path: &Path) -> bool {
+    if has_self_binary_name(path) {
+        return true;
+    }
+    if std::env::current_exe()
+        .ok()
+        .is_some_and(|exe| same_exe_path(path, &exe))
+    {
+        return true;
+    }
+    let installed = crate::system::service::installed_exe();
+    same_exe_path(path, &installed)
+}
+
+pub fn reject_self_binary(path: &Path) -> Result<(), String> {
+    if is_self_binary(path) {
+        return Err("Указан исполняемый файл самой утилиты. В пункте [4] укажите папку Antigravity App или IDE либо файл Antigravity CLI (agy.exe).".into());
+    }
+    Ok(())
 }
 
 fn is_gemini_desktop(path: &Path) -> bool {
@@ -51,6 +141,7 @@ fn reject_gemini(path: &Path) -> Result<(), String> {
 }
 
 fn validate(path: &Path) -> Result<(PathBuf, Vec<FoundTarget>), String> {
+    reject_self_binary(path)?;
     reject_gemini(path)?;
     if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
         return Err("Укажите фактический путь к установке Antigravity.".into());
@@ -58,6 +149,7 @@ fn validate(path: &Path) -> Result<(PathBuf, Vec<FoundTarget>), String> {
     recover_targets_in_path(path)?;
     let root = fs::canonicalize(path)
         .map_err(|error| format!("Не удалось открыть {}: {error}", mask_path(path)))?;
+    reject_self_binary(&root)?;
     reject_gemini(&root)?;
     let found = find_targets_in_path(&root);
     if found.is_empty() {
@@ -71,8 +163,9 @@ fn validate(path: &Path) -> Result<(PathBuf, Vec<FoundTarget>), String> {
     let targets: Vec<_> = found
         .into_iter()
         .filter(|target| {
-            !matches!(target.kind, TargetKind::IdeAsar | TargetKind::IdeMainJs)
-                || check_target_state(target) != BinaryState::Unknown
+            !is_self_binary(&target.path)
+                && (!matches!(target.kind, TargetKind::IdeAsar | TargetKind::IdeMainJs)
+                    || check_target_state(target) != BinaryState::Unknown)
         })
         .collect();
     if targets.is_empty() {
@@ -214,5 +307,47 @@ mod tests {
             assert!(validate(&archive).unwrap_err().contains("Gemini Desktop"));
             assert_eq!(fs::read(&archive).unwrap(), b"fixture");
         }
+    }
+
+    #[test]
+    fn rejects_self_binary_and_auto_prunes_saved_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let self_named = temp.path().join("antigravity-bypass-windows.exe");
+        fs::write(&self_named, b"MZ00").unwrap();
+        assert!(reject_self_binary(&self_named).is_err());
+        assert!(validate(&self_named)
+            .unwrap_err()
+            .contains("исполняемый файл самой утилиты"));
+
+        for name in [
+            "antigravity-bypass-linux-x64",
+            "antigravity-bypass-russia.exe",
+            "ag-bypass",
+            "ag_dns.exe",
+        ] {
+            assert!(
+                reject_self_binary(&temp.path().join(name)).is_err(),
+                "{name}"
+            );
+        }
+
+        let current = std::env::current_exe().unwrap();
+        assert!(reject_self_binary(&current).is_err());
+        assert!(validate(&current).is_err());
+        assert!(reject_self_binary(&crate::system::service::installed_exe()).is_err());
+
+        // Auto-pruning removes previously saved self-binary paths on load (#88).
+        let settings = temp.path().join("manual-installations.json");
+        let valid_install = temp.path().join("Antigravity IDE");
+        fs::create_dir_all(&valid_install).unwrap();
+        write_path(&settings, &valid_install).unwrap();
+        write_path(&settings, &self_named).unwrap();
+        write_path(&settings, &current).unwrap();
+        assert_eq!(read_paths(&settings).unwrap().len(), 3);
+
+        let loaded = saved_from(&settings);
+        assert_eq!(loaded, vec![valid_install.clone()]);
+        // Cleaned list is persisted to disk so subsequent loads stay clean.
+        assert_eq!(read_paths(&settings).unwrap(), vec![valid_install]);
     }
 }

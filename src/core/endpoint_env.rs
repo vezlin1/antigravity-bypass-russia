@@ -290,11 +290,93 @@ mod windows {
     }
 }
 
-pub(super) fn managed_endpoint(value: &str) -> bool {
+const LOOPBACK_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Parses a loopback HTTP(S) endpoint URL (e.g. `http://127.0.0.1:8585`,
+/// `http://localhost:8585`, `http://[::1]:8585`) into a socket address.
+pub fn parse_loopback_endpoint(value: &str) -> Option<std::net::SocketAddr> {
+    let trimmed = value.trim();
+    let (default_port, rest) = if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        (80u16, &trimmed[7..])
+    } else if trimmed
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        (443u16, &trimmed[8..])
+    } else {
+        return None;
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (ip, port_str) = if let Some(after_bracket) = authority.strip_prefix("[::1]") {
+        let port_part = if after_bracket.is_empty() {
+            None
+        } else {
+            Some(after_bracket.strip_prefix(':')?)
+        };
+        (
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            port_part,
+        )
+    } else {
+        let (host, port_part) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        let ip = if host.eq_ignore_ascii_case("localhost") {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        } else {
+            let v4: std::net::Ipv4Addr = host.parse().ok()?;
+            if !v4.is_loopback() {
+                return None;
+            }
+            std::net::IpAddr::V4(v4)
+        };
+        (ip, port_part)
+    };
+    let port = match port_str {
+        Some(p) => {
+            let parsed: u16 = p.parse().ok()?;
+            if parsed == 0 {
+                return None;
+            }
+            parsed
+        }
+        None => default_port,
+    };
+    Some(std::net::SocketAddr::new(ip, port))
+}
+
+/// Probes a loopback endpoint URL with a bounded TCP connect timeout.
+/// Returns `None` for non-loopback URLs, `Some(true)` if a local listener is
+/// reachable, and `Some(false)` when nothing accepts TCP connections (#91).
+pub fn probe_loopback_endpoint(value: &str, timeout: std::time::Duration) -> Option<bool> {
+    let addr = parse_loopback_endpoint(value)?;
+    Some(std::net::TcpStream::connect_timeout(&addr, timeout).is_ok())
+}
+
+/// Returns `true` when `value` is a loopback HTTP(S) URL with no active local
+/// listener responding within 300 ms (#91).
+pub fn is_dead_loopback_endpoint(value: &str) -> bool {
+    probe_loopback_endpoint(value, LOOPBACK_PROBE_TIMEOUT) == Some(false)
+}
+
+pub(super) fn is_known_managed_endpoint(value: &str) -> bool {
     matches!(
         value,
         "" | "https://cloudcode-pa.googleapis.com" | super::endpoint::DAILY_ENDPOINT
     ) || is_gateway_endpoint(value)
+}
+
+#[cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
+pub(super) fn managed_endpoint(value: &str) -> bool {
+    is_known_managed_endpoint(value) || is_dead_loopback_endpoint(value)
 }
 pub fn restore_gateway() -> Result<(), String> {
     #[cfg(windows)]
@@ -357,4 +439,61 @@ pub fn restore() -> Result<(), String> {
 /// Recognize only endpoints installed by versions 2.3.0/2.3.1, for migration.
 pub(super) fn is_gateway_endpoint(value: &str) -> bool {
     (18443..=18463).any(|port| value == format!("http://127.0.0.1:{port}"))
+}
+
+#[cfg(test)]
+mod loopback_guard_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
+
+    #[test]
+    fn parses_valid_loopback_urls_and_rejects_external_or_malformed_urls() {
+        assert_eq!(
+            parse_loopback_endpoint("http://127.0.0.1:8585"),
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8585))
+        );
+        assert_eq!(
+            parse_loopback_endpoint("https://127.0.0.1:8585/v1/test"),
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8585))
+        );
+        assert_eq!(
+            parse_loopback_endpoint("HTTP://localhost:9000/"),
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000))
+        );
+        assert_eq!(
+            parse_loopback_endpoint("http://[::1]:8585"),
+            Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8585))
+        );
+        for non_loopback in [
+            "https://custom.example",
+            "https://daily-cloudcode-pa.googleapis.com",
+            "http://127.0.0.1.evil.test:8585",
+            "http://192.168.1.1:8585",
+            "http://127.0.0.1:0",
+            "ftp://127.0.0.1:8585",
+            "http://user@127.0.0.1:8585",
+            "",
+        ] {
+            assert_eq!(parse_loopback_endpoint(non_loopback), None, "{non_loopback}");
+        }
+    }
+
+    #[test]
+    fn distinguishes_live_loopback_proxy_from_dead_leftover_endpoint() {
+        // Bind an ephemeral loopback listener so we have a guaranteed live port.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_port = listener.local_addr().unwrap().port();
+        let live_url = format!("http://127.0.0.1:{live_port}");
+        assert!(!is_dead_loopback_endpoint(&live_url));
+        assert!(!managed_endpoint(&live_url));
+
+        // Drop the listener so the port stops accepting connections.
+        drop(listener);
+        assert!(is_dead_loopback_endpoint(&live_url));
+        assert!(managed_endpoint(&live_url));
+
+        // Non-loopback custom endpoints are never treated as dead loopback URLs.
+        assert!(!is_dead_loopback_endpoint("https://custom.example"));
+        assert!(!managed_endpoint("https://custom.example"));
+    }
 }

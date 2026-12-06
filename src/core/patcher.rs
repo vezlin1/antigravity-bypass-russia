@@ -28,6 +28,7 @@ pub enum PatchOutcome {
     AlreadyPatched,
     Restored,
     AlreadyStock,
+    SupersededByUpdate,
     NotApplicable,
 }
 impl std::fmt::Display for PatchOutcome {
@@ -37,6 +38,10 @@ impl std::fmt::Display for PatchOutcome {
             Self::AlreadyPatched => write!(f, "Все поддерживаемые участки уже пропатчены"),
             Self::Restored => write!(f, "Точные исходные байты восстановлены"),
             Self::AlreadyStock => write!(f, "Исходное состояние; изменений нет"),
+            Self::SupersededByUpdate => write!(
+                f,
+                "Файл уже обновлён новой версией приложения; старая запись отката архивирована"
+            ),
             Self::NotApplicable => write!(
                 f,
                 "Поддерживаемых участков патча нет; файл оставлен без изменений"
@@ -784,6 +789,21 @@ pub struct TargetInspection {
     pub profile: Option<&'static str>,
     pub reason: Option<&'static str>,
     pub counts: Option<MatchCounts>,
+    pub has_reset_tier_anchor: Option<bool>,
+    pub has_google_internal_anchor: Option<bool>,
+}
+
+fn js_anchor_flags(data: &[u8], kind: TargetKind) -> (Option<bool>, Option<bool>) {
+    if kind != TargetKind::IdeMainJs {
+        return (None, None);
+    }
+    match std::str::from_utf8(data) {
+        Ok(text) => (
+            Some(text.contains("resetIsTierGCPTos")),
+            Some(text.contains("isGoogleInternal")),
+        ),
+        Err(_) => (None, None),
+    }
 }
 
 fn known_profile(name: &str) -> Option<&'static str> {
@@ -882,6 +902,8 @@ pub fn inspect_target(target: &FoundTarget) -> TargetInspection {
                 profile: None,
                 reason: Some(reason),
                 counts: None,
+                has_reset_tier_anchor: None,
+                has_google_internal_anchor: None,
             };
         }
     };
@@ -889,18 +911,23 @@ pub fn inspect_target(target: &FoundTarget) -> TargetInspection {
 }
 
 pub(crate) fn inspect_data(data: &[u8], kind: TargetKind) -> TargetInspection {
+    let (has_reset_tier_anchor, has_google_internal_anchor) = js_anchor_flags(data, kind);
     match scan(data, kind, Mode::Count) {
         Scan::LegacyX64V1 => TargetInspection {
             state: BinaryState::PartiallyPatched,
             profile: Some("agy-x64-long-v1"),
             reason: Some("legacy_x64_v1"),
             counts: None,
+            has_reset_tier_anchor,
+            has_google_internal_anchor,
         },
         Scan::LegacyX64Diagnostic => TargetInspection {
             state: BinaryState::PartiallyPatched,
             profile: Some("agy-x64-backend-v4"),
             reason: Some("legacy_x64_diagnostic"),
             counts: None,
+            has_reset_tier_anchor,
+            has_google_internal_anchor,
         },
         Scan::Plan(Ok(p)) => {
             let state = state_from_counts(p.changes, p.existing);
@@ -913,6 +940,8 @@ pub(crate) fn inspect_data(data: &[u8], kind: TargetKind) -> TargetInspection {
                     core: None,
                     login: None,
                 }),
+                has_reset_tier_anchor,
+                has_google_internal_anchor,
             }
         }
         Scan::Plan(Err(error)) => {
@@ -922,6 +951,8 @@ pub(crate) fn inspect_data(data: &[u8], kind: TargetKind) -> TargetInspection {
                 profile,
                 reason: Some(reason),
                 counts,
+                has_reset_tier_anchor,
+                has_google_internal_anchor,
             }
         }
     }
@@ -1128,11 +1159,27 @@ fn resolve_target(target: &FoundTarget) -> Result<FoundTarget, String> {
     Ok(target)
 }
 
+fn is_vscode_extension_js(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("extension.js"))
+}
+
 /// The outcome when a plan has nothing to change.
-fn unchanged_outcome(existing: usize, kind: TargetKind) -> Result<PatchOutcome, String> {
+fn unchanged_outcome(
+    existing: usize,
+    target: &FoundTarget,
+    before: &[u8],
+) -> Result<PatchOutcome, String> {
     if existing > 0 {
         Ok(PatchOutcome::AlreadyPatched)
-    } else if matches!(kind, TargetKind::IdeAsar) {
+    } else if matches!(target.kind, TargetKind::IdeAsar)
+        || (target.kind == TargetKind::IdeMainJs
+            && is_vscode_extension_js(&target.path)
+            && matches!(
+                js_anchor_flags(before, target.kind),
+                (Some(false), Some(false))
+            ))
+    {
         Ok(PatchOutcome::NotApplicable)
     } else {
         Err("Версия/сигнатура не поддерживается; файл не изменён".into())
@@ -1160,7 +1207,7 @@ fn patch_target_locked(target: &FoundTarget) -> Result<PatchOutcome, String> {
                 target.kind == TargetKind::AgyCli && planned.changes > 0 && planned.existing > 0;
             // Nothing to write: answer without copying the (borrowed) file.
             if planned.changes == 0 && !partial {
-                return unchanged_outcome(planned.existing, target.kind);
+                return unchanged_outcome(planned.existing, target, &before);
             }
             (None, Some(planned.into_owned()))
         }
@@ -1211,7 +1258,7 @@ fn patch_target_locked(target: &FoundTarget) -> Result<PatchOutcome, String> {
     }
     let p = p.ok_or("Нет проверенного плана патча")?;
     if p.changes == 0 {
-        return unchanged_outcome(p.existing, target.kind);
+        return unchanged_outcome(p.existing, target, &before);
     }
     ensure_file_closed(&target.path)?;
     #[cfg(target_os = "macos")]
@@ -1237,7 +1284,342 @@ pub fn restore_target(target: &FoundTarget) -> Result<PatchOutcome, String> {
     result
 }
 
+/// Read-only list of distinct `agy` CLI binaries when multiple copies are
+/// present across discovered targets or `PATH`.
+#[allow(dead_code)]
+pub fn duplicate_cli_paths(targets: &[FoundTarget]) -> Vec<PathBuf> {
+    duplicate_cli_paths_with(targets, &crate::core::detector::cli_paths_in_path())
+}
+
+#[allow(dead_code)]
+fn duplicate_cli_paths_with(targets: &[FoundTarget], path_clis: &[PathBuf]) -> Vec<PathBuf> {
+    let mut combined = crate::core::detector::cli_paths_in_targets(targets);
+    for path in path_clis {
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        if !combined
+            .iter()
+            .any(|existing| crate::core::detector::same_target_path(existing, &canonical))
+        {
+            combined.push(canonical);
+        }
+    }
+    if combined.len() > 1 {
+        combined
+    } else {
+        Vec::new()
+    }
+}
+
+/// Privacy-safe count of duplicate `agy` CLI installations (0 when at most one
+/// distinct copy exists).
+#[allow(dead_code)]
+pub fn duplicate_cli_count(targets: &[FoundTarget]) -> usize {
+    duplicate_cli_paths(targets).len()
+}
+
+/// Human-readable warning for local UI when more than one `agy` CLI binary is
+/// installed (e.g., a stale copy shadowing a newer binary in `PATH`).
+#[allow(dead_code)]
+pub fn duplicate_cli_warning(targets: &[FoundTarget]) -> Option<String> {
+    format_duplicate_cli_warning(&duplicate_cli_paths(targets))
+}
+
+#[allow(dead_code)]
+fn format_duplicate_cli_warning(paths: &[PathBuf]) -> Option<String> {
+    if paths.len() <= 1 {
+        return None;
+    }
+    let list = paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "Обнаружено несколько копий Antigravity CLI ({}): {list}. Устаревшая копия в PATH может перекрывать обновлённую версию.",
+        paths.len()
+    ))
+}
+
+#[cfg(any(windows, test))]
+fn pe_has_authenticode_table(data: &[u8]) -> bool {
+    if data.len() < 64 || !data.starts_with(b"MZ") {
+        return false;
+    }
+    let pe_offset = u32::from_le_bytes(data[60..64].try_into().unwrap()) as usize;
+    let Some(pe_end) = pe_offset.checked_add(24) else {
+        return false;
+    };
+    if pe_end > data.len() || &data[pe_offset..pe_offset + 4] != b"PE\0\0" {
+        return false;
+    }
+    let opt_size = u16::from_le_bytes(data[pe_offset + 20..pe_offset + 22].try_into().unwrap()) as usize;
+    let opt_offset = pe_end;
+    let Some(opt_end) = opt_offset.checked_add(opt_size) else {
+        return false;
+    };
+    if opt_size < 2 || opt_end > data.len() {
+        return false;
+    }
+    let magic = u16::from_le_bytes(data[opt_offset..opt_offset + 2].try_into().unwrap());
+    let (dir_count_rel, cert_dir_rel) = match magic {
+        0x10b => (92usize, 128usize), // PE32: NumberOfRvaAndSizes @ 92, Security @ 96 + 4*8
+        0x20b => (108usize, 144usize), // PE32+: NumberOfRvaAndSizes @ 108, Security @ 112 + 4*8
+        _ => return false,
+    };
+    if opt_size < cert_dir_rel + 8 {
+        return false;
+    }
+    let dir_count = u32::from_le_bytes(
+        data[opt_offset + dir_count_rel..opt_offset + dir_count_rel + 4]
+            .try_into()
+            .unwrap(),
+    );
+    if dir_count <= 4 {
+        return false;
+    }
+    let cert_offset = u32::from_le_bytes(
+        data[opt_offset + cert_dir_rel..opt_offset + cert_dir_rel + 4]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let cert_size = u32::from_le_bytes(
+        data[opt_offset + cert_dir_rel + 4..opt_offset + cert_dir_rel + 8]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    cert_offset > 0
+        && cert_size > 0
+        && cert_offset
+            .checked_add(cert_size)
+            .is_some_and(|end| end <= data.len())
+}
+
+#[cfg(any(windows, test))]
+fn subject_has_google_llc_cn(subject: &str) -> bool {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in subject.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => {
+                escaped = true;
+            }
+            '"' => {
+                in_quotes = !in_quotes;
+            }
+            ',' if !in_quotes => {
+                parts.push(std::mem::take(&mut current));
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    parts.into_iter().any(|rdn| {
+        rdn.trim()
+            .split_once('=')
+            .is_some_and(|(key, val)| key.trim().eq_ignore_ascii_case("CN") && val.trim() == "Google LLC")
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn codesign_output_has_google_team_id(stderr: &str, stdout: &str) -> bool {
+    stderr
+        .lines()
+        .chain(stdout.lines())
+        .any(|line| line.trim() == "TeamIdentifier=EQHXZ8M8AV")
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn extract_go_buildinfo_in(file: &object::File<'_>, data: &[u8]) -> Option<Vec<u8>> {
+    for section in file.sections() {
+        if !matches!(
+            section.name(),
+            Ok(".go.buildinfo" | "__go_buildinfo" | ".data")
+        ) {
+            continue;
+        }
+        let Some((start, size)) = section.file_range() else {
+            continue;
+        };
+        let Ok(range) = section_range(start, size.min(64 * 1024)) else {
+            continue;
+        };
+        let Ok(bytes) = section_bytes(data, &range) else {
+            continue;
+        };
+        if let Some(at) = (0..bytes.len().saturating_sub(31)).step_by(16).find(|&at| {
+            bytes[at..].starts_with(b"\xff Go buildinf:")
+                && matches!(bytes[at + 14], 4 | 8)
+                && bytes[at + 15] & !3 == 0
+        }) {
+            let end = (at + 256).min(bytes.len());
+            return Some(bytes[at..end].to_vec());
+        }
+    }
+    None
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn has_any_patched_signature_in(file: &object::File<'_>, data: &[u8]) -> bool {
+    let patterns = [
+        regex_mgr_x64_patched(),
+        regex_mgr_arm64_patched(),
+        regex_cli_arm64_patched(),
+        regex_cli_x64_long_patched(),
+        regex_cli_x64_backend_patched(),
+        regex_cli_x64_long_v1_patched(),
+    ];
+    for section in file.sections().filter(|s| s.kind() == SectionKind::Text) {
+        let Some((start, size)) = section.file_range() else {
+            continue;
+        };
+        let Ok(range) = section_range(start, size) else {
+            return true;
+        };
+        let Ok(bytes) = section_bytes(data, &range) else {
+            return true;
+        };
+        if patterns.iter().any(|re| re.is_match(bytes)) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn linux_is_clean_go_elf(data: &[u8]) -> bool {
+    let Ok(file) = object::File::parse(data) else {
+        return false;
+    };
+    file.format() == object::BinaryFormat::Elf
+        && extract_go_buildinfo_in(&file, data).is_some()
+        && !has_any_patched_signature_in(&file, data)
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn linux_has_retired_record(path: &Path) -> bool {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".ag-backups");
+    let dir = path.with_file_name(name);
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.ends_with(".record.json"))
+    })
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn linux_is_verified_stock_update(data: &[u8], original: &[u8]) -> bool {
+    if data == original || !linux_is_clean_go_elf(data) {
+        return false;
+    }
+    let Ok(file) = object::File::parse(data) else {
+        return false;
+    };
+    let Some(cur_buildinfo) = extract_go_buildinfo_in(&file, data) else {
+        return false;
+    };
+    let orig_buildinfo = object::File::parse(original)
+        .ok()
+        .and_then(|orig_file| extract_go_buildinfo_in(&orig_file, original));
+    data.len() != original.len() || orig_buildinfo.as_deref() != Some(cur_buildinfo.as_slice())
+}
+
+fn is_verified_vendor_stock(path: &Path, data: &[u8], kind: TargetKind) -> bool {
+    if !matches!(kind, TargetKind::LanguageServer | TargetKind::AgyCli) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        if !pe_has_authenticode_table(data) {
+            return false;
+        }
+        let Some(path_str) = path.to_str() else {
+            return false;
+        };
+        if path_str.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+            return false;
+        }
+        let escaped = path_str.replace('\'', "''");
+        let script = format!(
+            "$sig = Get-AuthenticodeSignature -LiteralPath '{escaped}'; \
+             if ($sig -and $sig.Status -eq 'Valid' -and $sig.SignerCertificate) {{ \
+                 Write-Output $sig.SignerCertificate.Subject \
+             }}"
+        );
+        let Ok(output) = crate::system::powershell::output(&script) else {
+            return false;
+        };
+        if !output.status.success() {
+            return false;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        stdout.lines().any(|line| subject_has_google_llc_cn(line.trim()))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = data;
+        let verify = crate::system::command::output(
+            "codesign",
+            ["--verify", "--strict", "--"]
+                .into_iter()
+                .map(std::ffi::OsStr::new)
+                .chain([path.as_os_str()]),
+        );
+        if !verify.is_ok_and(|out| out.status.success()) {
+            return false;
+        }
+        let Ok(details) = crate::system::command::output(
+            "codesign",
+            ["-dv", "--verbose=2", "--"]
+                .into_iter()
+                .map(std::ffi::OsStr::new)
+                .chain([path.as_os_str()]),
+        ) else {
+            return false;
+        };
+        if !details.status.success() {
+            return false;
+        }
+        let stderr = String::from_utf8_lossy(&details.stderr);
+        let stdout = String::from_utf8_lossy(&details.stdout);
+        codesign_output_has_google_team_id(&stderr, &stdout)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        match journal::read_original(path) {
+            Ok(Some(Some(original))) => linux_is_verified_stock_update(data, &original),
+            Ok(None) => linux_has_retired_record(path) && linux_is_clean_go_elf(data),
+            _ => false,
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (path, data);
+        false
+    }
+}
+
 fn restore_target_locked(target: &FoundTarget) -> Result<PatchOutcome, String> {
+    restore_target_locked_with(target, is_verified_vendor_stock)
+}
+
+fn restore_target_locked_with(
+    target: &FoundTarget,
+    verify_vendor_stock: impl Fn(&Path, &[u8], TargetKind) -> bool,
+) -> Result<PatchOutcome, String> {
     crate::system::fs_utils::recover_pending(&target.path)?;
     ensure_not_symlink(&target.path)?;
     ensure_file_closed(&target.path)?;
@@ -1249,6 +1631,18 @@ fn restore_target_locked(target: &FoundTarget) -> Result<PatchOutcome, String> {
         // The updater has already replaced patched bytes with a known clean
         // executable. Retire the old record while keeping historical backups.
         journal::retire(&target.path, Some(&before))?;
+        return Ok(PatchOutcome::AlreadyStock);
+    }
+    if current_state == BinaryState::Unknown
+        && verify_vendor_stock(&target.path, &before, target.kind)
+    {
+        if journal::has_record(&target.path) {
+            // The updater replaced a previously patched file with an authentic
+            // vendor binary whose version is not yet recognized. Retire the stale
+            // rollback journal while keeping historical backup files archived.
+            journal::retire(&target.path, Some(&before))?;
+            return Ok(PatchOutcome::SupersededByUpdate);
+        }
         return Ok(PatchOutcome::AlreadyStock);
     }
     #[cfg(target_os = "macos")]
@@ -2608,5 +3002,255 @@ mod tests {
         assert_eq!(check_target_state(&target), BinaryState::Unknown);
         drop(lock);
         assert_eq!(check_target_state(&target), BinaryState::Stock);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn rollback_retires_journal_for_verified_vendor_stock_update_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = FoundTarget {
+            path: dir.path().join("agy.exe"),
+            kind: TargetKind::AgyCli,
+            name: "agy".into(),
+        };
+        let stock = two_gate_x64_fixture();
+        fs::write(&target.path, &stock).unwrap();
+        assert_eq!(patch_target(&target).unwrap(), PatchOutcome::Changed(2));
+        let backup_dir = dir.path().join("agy.exe.ag-backups");
+        let record_bytes = fs::read(backup_dir.join("current.json")).unwrap();
+        let updated = pe_fixture(b"newer vendor stock binary", 0x8664);
+        fs::write(&target.path, &updated).unwrap();
+
+        // Unverified binary is still refused and leaves active record intact.
+        assert!(restore_target_locked_with(&target, |_, _, _| false).is_err());
+        assert!(journal::has_record(&target.path));
+        assert_eq!(fs::read(&target.path).unwrap(), updated);
+
+        // Verified vendor stock binary retires the stale journal and preserves backup.
+        assert_eq!(
+            restore_target_locked_with(&target, |_, _, _| true).unwrap(),
+            PatchOutcome::SupersededByUpdate
+        );
+        assert!(!journal::has_record(&target.path));
+        assert_eq!(fs::read(&target.path).unwrap(), updated);
+        assert_eq!(
+            fs::read(backup_dir.join(format!("{}.bin", journal::digest(&stock)))).unwrap(),
+            stock
+        );
+        assert_eq!(
+            fs::read(backup_dir.join(format!("{}.record.json", journal::digest(&record_bytes))))
+                .unwrap(),
+            record_bytes
+        );
+
+        // Repeating rollback on the already-retired vendor stock binary succeeds cleanly.
+        assert_eq!(
+            restore_target_locked_with(&target, |_, _, _| true).unwrap(),
+            PatchOutcome::AlreadyStock
+        );
+    }
+
+    #[test]
+    fn vendor_stock_authenticity_parsers_validate_google_signatures() {
+        // Windows Authenticode CN parser
+        assert!(subject_has_google_llc_cn(
+            "CN=Google LLC, O=Google LLC, L=Mountain View, S=California, C=US"
+        ));
+        assert!(subject_has_google_llc_cn(
+            "O=\"Google, Inc.\", CN=\"Google LLC\", C=US"
+        ));
+        assert!(!subject_has_google_llc_cn("CN=Evil Google LLC, O=Evil"));
+        assert!(!subject_has_google_llc_cn("CN=Other, O=Google LLC"));
+        assert!(!subject_has_google_llc_cn(""));
+
+        // Windows PE Certificate Table pre-check
+        let unsigned = pe_fixture(b"\x90\x90", 0x8664);
+        assert!(!pe_has_authenticode_table(&unsigned));
+        let mut signed = unsigned.clone();
+        // Set NumberOfRvaAndSizes = 16 at opt_offset (152) + 108 = 260
+        signed[260..264].copy_from_slice(&16u32.to_le_bytes());
+        // Set Security Directory (offset, size) at opt_offset (152) + 144 = 296
+        let cert_offset = signed.len() as u32;
+        signed[296..300].copy_from_slice(&cert_offset.to_le_bytes());
+        signed[300..304].copy_from_slice(&16u32.to_le_bytes());
+        signed.extend_from_slice(&[0xaa; 16]);
+        assert!(pe_has_authenticode_table(&signed));
+
+        // macOS codesign TeamIdentifier check
+        assert!(codesign_output_has_google_team_id(
+            "Authority=Developer ID Application: Google LLC (EQHXZ8M8AV)\nTeamIdentifier=EQHXZ8M8AV\n",
+            ""
+        ));
+        assert!(!codesign_output_has_google_team_id(
+            "Signature=adhoc\nTeamIdentifier=not set\n",
+            ""
+        ));
+        assert!(!codesign_output_has_google_team_id(
+            "TeamIdentifier=FAKEEQHXZ8M8AV\n",
+            ""
+        ));
+    }
+
+    fn elf_go_fixture(text: &[u8], build_tag: &[u8], extra_pad: usize) -> Vec<u8> {
+        let mut data = vec![0u8; 1024 + extra_pad];
+        // ELF64 little-endian header (64 bytes)
+        data[0..4].copy_from_slice(b"\x7fELF");
+        data[4] = 2; // ELFCLASS64
+        data[5] = 1; // ELFDATA2LSB
+        data[6] = 1; // EV_CURRENT
+        data[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        data[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        data[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+        data[40..48].copy_from_slice(&64u64.to_le_bytes()); // e_shoff = 64
+        data[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        data[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        data[60..62].copy_from_slice(&4u16.to_le_bytes()); // e_shnum = 4 (null, .shstrtab, .text, .go.buildinfo)
+        data[62..64].copy_from_slice(&1u16.to_le_bytes()); // e_shstrndx = 1
+
+        // Section string table at offset 384 (length 32)
+        let shstrtab = b"\0.shstrtab\0.text\0.go.buildinfo\0";
+        data[384..384 + shstrtab.len()].copy_from_slice(shstrtab);
+
+        // Section 1: .shstrtab (at 64 + 64 = 128)
+        let s1 = 128;
+        data[s1..s1 + 4].copy_from_slice(&1u32.to_le_bytes()); // sh_name
+        data[s1 + 4..s1 + 8].copy_from_slice(&3u32.to_le_bytes()); // SHT_STRTAB
+        data[s1 + 24..s1 + 32].copy_from_slice(&384u64.to_le_bytes()); // sh_offset
+        data[s1 + 32..s1 + 40].copy_from_slice(&(shstrtab.len() as u64).to_le_bytes());
+
+        // Section 2: .text (at 64 + 128 = 192), file offset 512, size 256
+        let s2 = 192;
+        data[s2..s2 + 4].copy_from_slice(&11u32.to_le_bytes()); // ".text"
+        data[s2 + 4..s2 + 8].copy_from_slice(&1u32.to_le_bytes()); // SHT_PROGBITS
+        data[s2 + 8..s2 + 16].copy_from_slice(&6u64.to_le_bytes()); // SHF_ALLOC | SHF_EXECINSTR
+        data[s2 + 24..s2 + 32].copy_from_slice(&512u64.to_le_bytes());
+        data[s2 + 32..s2 + 40].copy_from_slice(&256u64.to_le_bytes());
+        data[512..512 + text.len()].copy_from_slice(text);
+
+        // Section 3: .go.buildinfo (at 64 + 192 = 256), file offset 768, size 128
+        let s3 = 256;
+        data[s3..s3 + 4].copy_from_slice(&17u32.to_le_bytes()); // ".go.buildinfo"
+        data[s3 + 4..s3 + 8].copy_from_slice(&1u32.to_le_bytes()); // SHT_PROGBITS
+        data[s3 + 8..s3 + 16].copy_from_slice(&3u64.to_le_bytes()); // SHF_WRITE | SHF_ALLOC
+        data[s3 + 24..s3 + 32].copy_from_slice(&768u64.to_le_bytes());
+        data[s3 + 32..s3 + 40].copy_from_slice(&128u64.to_le_bytes());
+        data[768..782].copy_from_slice(b"\xff Go buildinf:");
+        data[782] = 8;
+        data[783] = 2;
+        data[800..800 + build_tag.len()].copy_from_slice(build_tag);
+        data
+    }
+
+    #[test]
+    fn linux_stock_update_verification_accepts_clean_new_go_elf_and_rejects_tampered() {
+        let orig = elf_go_fixture(b"\x90\x90\x90\x90", b"go1.23.0", 0);
+        let new_stock = elf_go_fixture(b"\x90\x90\x90\x90", b"go1.24.0", 64);
+        assert!(linux_is_verified_stock_update(&new_stock, &orig));
+
+        // Same size + same Go buildinfo with unknown in-place edit is NOT verified stock.
+        let tampered_same = elf_go_fixture(b"\xcc\xcc\xcc\xcc", b"go1.23.0", 0);
+        assert!(!linux_is_verified_stock_update(&tampered_same, &orig));
+
+        // Binary containing a known patched opcode signature is rejected even with new buildinfo.
+        let patched_mgr = b"\xc6\x40\x08\x01\x90\x90\x48\x8b\x44\x24\x20\x48\x89\x44\x60";
+        let still_patched = elf_go_fixture(patched_mgr, b"go1.24.0", 64);
+        assert!(!linux_is_verified_stock_update(&still_patched, &orig));
+
+        // Non-ELF binary is rejected.
+        let non_elf = pe_fixture(b"other", 0x8664);
+        assert!(!linux_is_verified_stock_update(&non_elf, &orig));
+
+        // Retired record presence check works for archived rollback records.
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("agy");
+        assert!(!linux_has_retired_record(&bin));
+        let backup_dir = dir.path().join("agy.ag-backups");
+        fs::create_dir_all(&backup_dir).unwrap();
+        assert!(!linux_has_retired_record(&bin));
+        fs::write(backup_dir.join("abc123.record.json"), b"{}").unwrap();
+        assert!(linux_has_retired_record(&bin));
+    }
+
+    #[test]
+    fn vscode_extension_js_without_anchors_is_not_applicable_while_main_js_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let ext = FoundTarget {
+            path: dir.path().join("extension.js"),
+            kind: TargetKind::IdeMainJs,
+            name: "main.js (IDE)".into(),
+        };
+        let unrelated_js = b"exports.activate = function() { return 42; };";
+        fs::write(&ext.path, unrelated_js).unwrap();
+        assert_eq!(patch_target(&ext).unwrap(), PatchOutcome::NotApplicable);
+        assert_eq!(fs::read(&ext.path).unwrap(), unrelated_js);
+        assert!(!journal::has_record(&ext.path));
+
+        // If extension.js DOES contain one of the anchors without matching, still report error.
+        fs::write(&ext.path, b"function f(){ resetIsTierGCPTos(); other(); }").unwrap();
+        assert!(patch_target(&ext).is_err());
+
+        // Antigravity IDE main.js without anchors still reports unsupported version error.
+        let main = FoundTarget {
+            path: dir.path().join("main.js"),
+            kind: TargetKind::IdeMainJs,
+            name: "main.js (IDE)".into(),
+        };
+        fs::write(&main.path, unrelated_js).unwrap();
+        assert!(patch_target(&main).is_err());
+    }
+
+    #[test]
+    fn target_inspection_reports_js_anchor_flags_read_only() {
+        let neither = inspect_data(b"console.log('hi')", TargetKind::IdeMainJs);
+        assert_eq!(neither.has_reset_tier_anchor, Some(false));
+        assert_eq!(neither.has_google_internal_anchor, Some(false));
+
+        let reset_only = inspect_data(b"a.resetIsTierGCPTos()", TargetKind::IdeMainJs);
+        assert_eq!(reset_only.has_reset_tier_anchor, Some(true));
+        assert_eq!(reset_only.has_google_internal_anchor, Some(false));
+
+        let both = inspect_data(
+            b"x.resetIsTierGCPTos(),x.isGoogleInternal",
+            TargetKind::IdeMainJs,
+        );
+        assert_eq!(both.state, BinaryState::Stock);
+        assert_eq!(both.has_reset_tier_anchor, Some(true));
+        assert_eq!(both.has_google_internal_anchor, Some(true));
+
+        let invalid_utf8 = inspect_data(b"\xff\xfe", TargetKind::IdeMainJs);
+        assert_eq!(invalid_utf8.has_reset_tier_anchor, None);
+        assert_eq!(invalid_utf8.has_google_internal_anchor, None);
+
+        let binary = inspect_data(&pe_fixture(b"\x90", 0x8664), TargetKind::AgyCli);
+        assert_eq!(binary.has_reset_tier_anchor, None);
+        assert_eq!(binary.has_google_internal_anchor, None);
+    }
+
+    #[test]
+    fn duplicate_cli_warning_detects_shadowed_copies_across_targets_and_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("std_agy.exe");
+        let b = dir.path().join("path_agy.exe");
+        fs::write(&a, b"one").unwrap();
+        fs::write(&b, b"two").unwrap();
+        let target_a = FoundTarget {
+            path: a.clone(),
+            kind: TargetKind::AgyCli,
+            name: "agy.exe".into(),
+        };
+
+        assert!(duplicate_cli_paths_with(
+            std::slice::from_ref(&target_a),
+            std::slice::from_ref(&a)
+        )
+        .is_empty());
+        assert!(format_duplicate_cli_warning(std::slice::from_ref(&a)).is_none());
+
+        let dupes = duplicate_cli_paths_with(&[target_a], std::slice::from_ref(&b));
+        assert_eq!(dupes.len(), 2);
+        let warning = format_duplicate_cli_warning(&dupes).unwrap();
+        assert!(warning.contains("2"), "{warning}");
+        assert!(warning.contains("std_agy.exe"), "{warning}");
+        assert!(warning.contains("path_agy.exe"), "{warning}");
     }
 }
