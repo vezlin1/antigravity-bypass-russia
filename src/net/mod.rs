@@ -1464,6 +1464,27 @@ fn specific_bind_wins_over_wildcard(ip: std::net::Ipv4Addr) -> bool {
     received
 }
 
+fn select_preferred_own_ip(
+    saved_ip: std::net::Ipv4Addr,
+    default_ip: std::net::Ipv4Addr,
+    foreign_owners: &[crate::system::process::UdpPortOwner],
+    mut is_ready: impl FnMut(std::net::Ipv4Addr) -> bool,
+) -> Option<std::net::Ipv4Addr> {
+    let has_confirmed_foreign_on = |ip: std::net::Ipv4Addr| {
+        foreign_owners
+            .iter()
+            .any(|o| o.bind_addr == ip && o.executable_path.is_some())
+    };
+    if !has_confirmed_foreign_on(saved_ip) && is_ready(saved_ip) {
+        Some(saved_ip)
+    } else if saved_ip != default_ip && !has_confirmed_foreign_on(default_ip) && is_ready(default_ip)
+    {
+        Some(default_ip)
+    } else {
+        None
+    }
+}
+
 /// Fast port-53 preflight: inspects `0.0.0.0:53`, default loopback IP (`127.0.0.53:53`),
 /// probes for competing `ag_dns.exe` (`127.65.71.1`), and picks a free IP from the
 /// dynamic loopback pool (`127.0.0.53..=127.0.0.59`) if the default is occupied by a
@@ -1490,18 +1511,14 @@ pub fn preflight_port_53() -> Port53Preflight {
         .filter(|owner| !owner.is_our_service)
         .collect();
 
-    let preferred_own = if !foreign_owners.iter().any(|o| o.bind_addr == saved_ip)
-        && relay_ready_on(saved_ip, Duration::from_millis(150))
-    {
-        Some(saved_ip)
-    } else if saved_ip != default_ip
-        && !foreign_owners.iter().any(|o| o.bind_addr == default_ip)
-        && relay_ready_on(default_ip, Duration::from_millis(150))
-    {
-        Some(default_ip)
-    } else {
-        None
-    };
+    let preferred_own = select_preferred_own_ip(saved_ip, default_ip, &foreign_owners, |ip| {
+        relay_ready_on(ip, Duration::from_millis(150))
+    });
+    if let Some(own_ip) = preferred_own {
+        // When our own health port responds on `own_ip`, any uninspectable PID bound
+        // exclusively to `own_ip` (e.g. under EDR restrictions) belongs to our own relay.
+        foreign_owners.retain(|o| !(o.bind_addr == own_ip && o.executable_path.is_none()));
+    }
 
     let wildcard_conflict = foreign_owners.iter().any(|o| o.bind_addr.is_unspecified());
     let default_blocked = preferred_own != Some(default_ip)
@@ -1806,6 +1823,52 @@ mod startup_tests {
         let agent_rules = vec![("daily-cloudcode-pa.googleapis.com".to_string(), vec![])];
         let rules = assemble_dns_rules_for("127.0.0.54", &agent_rules, &[], &[], true, false);
         assert!(rules.iter().all(|(_, servers)| servers == "127.0.0.54"));
+    }
+
+    #[test]
+    fn preferred_own_ip_tolerates_uninspectable_pid_when_health_port_is_ready() {
+        use std::net::Ipv4Addr;
+        let ip = Ipv4Addr::new(127, 0, 0, 1);
+        let uninspectable = crate::system::process::UdpPortOwner {
+            pid: 777,
+            name: "ag_dns".into(),
+            bind_addr: ip,
+            executable_path: None,
+            is_our_service: false,
+            is_foreign_ag_dns: false,
+            windows_services: Vec::new(),
+            path_category: "unknown",
+        };
+        assert_eq!(
+            select_preferred_own_ip(
+                ip,
+                ip,
+                std::slice::from_ref(&uninspectable),
+                |candidate| candidate == ip
+            ),
+            Some(ip)
+        );
+        // When health port is NOT ready, do not claim ownership.
+        assert_eq!(
+            select_preferred_own_ip(ip, ip, std::slice::from_ref(&uninspectable), |_| false),
+            None
+        );
+
+        // When a confirmed foreign executable holds `ip`, do NOT claim ownership even if health replies.
+        let confirmed_foreign = crate::system::process::UdpPortOwner {
+            pid: 888,
+            name: "AdGuard".into(),
+            bind_addr: ip,
+            executable_path: Some(std::path::PathBuf::from("/Applications/AdGuard.app")),
+            is_our_service: false,
+            is_foreign_ag_dns: false,
+            windows_services: Vec::new(),
+            path_category: "other_local",
+        };
+        assert_eq!(
+            select_preferred_own_ip(ip, ip, &[confirmed_foreign], |_| true),
+            None
+        );
     }
 }
 

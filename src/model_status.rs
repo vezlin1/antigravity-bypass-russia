@@ -147,7 +147,9 @@ fn editor_extension_log_roots() -> Vec<PathBuf> {
         return Vec::new();
     }
     #[cfg(windows)]
-    let base = std::env::var_os("APPDATA").map(PathBuf::from);
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
     #[cfg(not(windows))]
     let base = Some(
         crate::system::env::expand_env_vars("~").join(if cfg!(target_os = "macos") {
@@ -155,7 +157,8 @@ fn editor_extension_log_roots() -> Vec<PathBuf> {
         } else {
             ".config"
         }),
-    );
+    )
+    .filter(|p| p.is_absolute());
     let Some(base) = base else {
         return Vec::new();
     };

@@ -518,16 +518,16 @@ fn env_proxy_entries() -> Vec<(&'static str, String)> {
 
 #[cfg(windows)]
 fn system_proxy_raw() -> Option<(bool, Option<String>)> {
-    use windows_sys::Win32::System::Registry::{
-        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
-    };
+    use windows_sys::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
     let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+    let (user_hive, key) = crate::system::user_context::user_registry_key(
+        r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+    );
     let mut enabled = 0u32;
     let mut size = std::mem::size_of::<u32>() as u32;
     let code = unsafe {
         RegGetValueW(
-            HKEY_CURRENT_USER,
+            user_hive,
             key.as_ptr(),
             wide("ProxyEnable").as_ptr(),
             RRF_RT_REG_DWORD,
@@ -546,7 +546,7 @@ fn system_proxy_raw() -> Option<(bool, Option<String>)> {
     let mut text_size = std::mem::size_of_val(&text) as u32;
     let server_code = unsafe {
         RegGetValueW(
-            HKEY_CURRENT_USER,
+            user_hive,
             key.as_ptr(),
             wide("ProxyServer").as_ptr(),
             RRF_RT_REG_SZ,
@@ -749,7 +749,9 @@ pub(super) fn daily_endpoint_configured() -> bool {
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::Registry::{RegGetValueW, RRF_NOEXPAND, RRF_RT_REG_SZ};
+        use windows_sys::Win32::System::Registry::{
+            RegGetValueW, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+        };
         let (user_hive, environment) = crate::system::user_context::environment_key();
         let name: Vec<u16> = "CLOUD_CODE_URL".encode_utf16().chain([0]).collect();
         let mut buf = [0u16; 256];
@@ -759,7 +761,7 @@ pub(super) fn daily_endpoint_configured() -> bool {
                 user_hive,
                 environment.as_ptr(),
                 name.as_ptr(),
-                RRF_RT_REG_SZ | RRF_NOEXPAND,
+                RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
                 std::ptr::null_mut(),
                 buf.as_mut_ptr().cast(),
                 &mut size,

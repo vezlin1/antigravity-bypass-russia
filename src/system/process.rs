@@ -613,6 +613,25 @@ impl UdpPortOwner {
     }
 }
 
+#[cfg(any(unix, test))]
+fn is_same_unix_service_exe(exe: &std::path::Path, our_exe: &std::path::Path) -> bool {
+    if exe == our_exe || exe.to_string_lossy() == format!("{} (deleted)", our_exe.display()) {
+        return true;
+    }
+    if let Ok(our_canon) = std::fs::canonicalize(our_exe) {
+        if exe == our_canon || exe.to_string_lossy() == format!("{} (deleted)", our_canon.display())
+        {
+            return true;
+        }
+        if let Ok(exe_canon) = std::fs::canonicalize(exe) {
+            if exe_canon == our_canon {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Maps an executable path into a closed, privacy-safe category for public JSON diagnostics.
 pub fn classify_path_category(
     path: Option<&std::path::Path>,
@@ -628,7 +647,11 @@ pub fn classify_path_category(
     if same_image_path(path, our_exe) {
         return "our_service";
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    if is_same_unix_service_exe(path, our_exe) {
+        return "our_service";
+    }
+    #[cfg(not(any(windows, unix)))]
     if path == our_exe {
         return "our_service";
     }
@@ -784,8 +807,7 @@ pub fn foreign_ag_dns_processes() -> Vec<UdpPortOwner> {
             if !name.eq_ignore_ascii_case(expected_name) {
                 continue;
             }
-            if exe == our_exe || exe.to_string_lossy() == format!("{} (deleted)", our_exe.display())
-            {
+            if is_same_unix_service_exe(&exe, &our_exe) {
                 continue;
             }
             let path_category = classify_path_category(Some(&exe), &our_exe);
@@ -1225,10 +1247,9 @@ fn parse_ss_owners_detailed(
             let executable_path = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
             #[cfg(not(target_os = "linux"))]
             let executable_path: Option<std::path::PathBuf> = None;
-            let is_our_service = executable_path.as_deref().is_some_and(|exe| {
-                exe == our_exe
-                    || exe.to_string_lossy() == format!("{} (deleted)", our_exe.display())
-            });
+            let is_our_service = executable_path
+                .as_deref()
+                .is_some_and(|exe| is_same_unix_service_exe(exe, &our_exe));
             let is_foreign_ag_dns = clean.eq_ignore_ascii_case(expected_name)
                 && executable_path.is_some()
                 && !is_our_service;
@@ -1266,9 +1287,48 @@ fn parse_ss_owners(text: &str, address: std::net::Ipv4Addr, port: u16) -> Vec<St
     owners
 }
 
+#[cfg(target_os = "macos")]
+fn macos_pid_executable(pid: u32) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut path = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let length =
+        unsafe { libc::proc_pidpath(pid as i32, path.as_mut_ptr().cast(), path.len() as u32) };
+    if length > 0 && (length as usize) < path.len() {
+        path.truncate(length as usize);
+        let raw = std::path::PathBuf::from(std::ffi::OsString::from_vec(path));
+        Some(std::fs::canonicalize(&raw).unwrap_or(raw))
+    } else {
+        None
+    }
+}
+
 /// Parses `lsof -nP -iUDP:<port> -Fpcn` records on macOS.
 #[cfg(any(target_os = "macos", test))]
 fn parse_lsof_udp_owners(text: &str, address: std::net::Ipv4Addr, port: u16) -> Vec<UdpPortOwner> {
+    let our_exe = crate::system::service::installed_exe();
+    #[cfg(target_os = "macos")]
+    let resolver = macos_pid_executable;
+    #[cfg(not(target_os = "macos"))]
+    let resolver = |_: u32| None;
+    parse_lsof_udp_owners_with(
+        text,
+        address,
+        port,
+        &our_exe,
+        crate::system::service::EXE_NAME,
+        resolver,
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_lsof_udp_owners_with(
+    text: &str,
+    address: std::net::Ipv4Addr,
+    port: u16,
+    our_exe: &std::path::Path,
+    service_exe_name: &str,
+    resolve_exe: impl Fn(u32) -> Option<std::path::PathBuf>,
+) -> Vec<UdpPortOwner> {
     let mut owners = Vec::new();
     let mut cur_pid: Option<u32> = None;
     let mut cur_name = String::new();
@@ -1297,20 +1357,40 @@ fn parse_lsof_udp_owners(text: &str, address: std::net::Ipv4Addr, port: u16) -> 
                     _ => continue,
                 }
             };
-            let name = if cur_name.is_empty() {
-                "unknown".to_string()
-            } else {
+            let executable_path = resolve_exe(pid);
+            let name = if !cur_name.is_empty() {
                 cur_name.clone()
+            } else if let Some(exe_name) = executable_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| sanitize_owner_name(&n.to_string_lossy()))
+                .filter(|s| !s.is_empty())
+            {
+                exe_name
+            } else {
+                "unknown".to_string()
             };
+            let is_our_service = executable_path
+                .as_deref()
+                .is_some_and(|exe| is_same_unix_service_exe(exe, our_exe));
+            let exe_matches_service_name = executable_path
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(service_exe_name))
+                || name.eq_ignore_ascii_case(service_exe_name);
+            let is_foreign_ag_dns =
+                exe_matches_service_name && executable_path.is_some() && !is_our_service;
+            let path_category = classify_path_category(executable_path.as_deref(), our_exe);
             let owner = UdpPortOwner {
                 pid,
                 name,
                 bind_addr,
-                executable_path: None,
-                is_our_service: false,
-                is_foreign_ag_dns: false,
+                executable_path,
+                is_our_service,
+                is_foreign_ag_dns,
                 windows_services: Vec::new(),
-                path_category: "unknown",
+                path_category,
             };
             if !owners
                 .iter()
@@ -1421,6 +1501,47 @@ mod port_owner_tests {
         assert_eq!(owners.len(), 2);
         assert_eq!(owners[0].safe_label(), "dnscrypt-proxy (PID 412)");
         assert_eq!(owners[1].safe_label(), "AdGuard (PID 901)");
+    }
+
+    #[test]
+    fn lsof_output_classifies_own_service_foreign_ag_dns_and_adguard() {
+        let our_exe =
+            std::path::Path::new("/Library/Application Support/AntigravityBypassRussia/ag_dns");
+        let output = "p501\ncag_dns\nn127.0.0.1:53\n\
+                      p502\ncag_dns\nn127.0.0.1:53\n\
+                      p503\ncAdGuard\nn*:53\n";
+        let owners = parse_lsof_udp_owners_with(
+            output,
+            "127.0.0.1".parse().unwrap(),
+            53,
+            our_exe,
+            "ag_dns",
+            |pid| match pid {
+                501 => Some(our_exe.to_path_buf()),
+                502 => Some(std::path::PathBuf::from(
+                    "/Users/SECRET_ALICE/Downloads/ag_dns",
+                )),
+                503 => Some(std::path::PathBuf::from(
+                    "/Applications/AdGuard.app/Contents/MacOS/AdGuard",
+                )),
+                _ => None,
+            },
+        );
+        assert_eq!(owners.len(), 3);
+        // PID 501: our own LaunchDaemon must be recognized as our service.
+        assert!(owners[0].is_our_service);
+        assert!(!owners[0].is_foreign_ag_dns);
+        assert_eq!(owners[0].path_category, "our_service");
+        // PID 502: foreign ag_dns from user folder.
+        assert!(!owners[1].is_our_service);
+        assert!(owners[1].is_foreign_ag_dns);
+        assert_eq!(owners[1].path_category, "user_profile");
+        assert!(!owners[1].safe_label().contains("SECRET_ALICE"));
+        assert!(owners[1].ui_label().contains("SECRET_ALICE"));
+        // PID 503: wildcard AdGuard listener.
+        assert!(!owners[2].is_our_service);
+        assert!(!owners[2].is_foreign_ag_dns);
+        assert_eq!(owners[2].bind_addr, std::net::Ipv4Addr::UNSPECIFIED);
     }
 
     #[cfg(windows)]

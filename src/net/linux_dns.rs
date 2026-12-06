@@ -119,13 +119,12 @@ fn read_plan_cached() -> Result<Option<Arc<Plan>>, String> {
     cached_plan_from(&PLAN_CACHE, &state_path(), read_plan_at)
 }
 
-fn validate_servers(servers: &[IpAddr]) -> Result<(), String> {
-    let active_ip = super::relay::listen_ip();
+fn validate_servers_for_ip(servers: &[IpAddr], listen_ip: &str) -> Result<(), String> {
     if servers.is_empty()
         || servers.len() > 16
         || servers.iter().any(|s| {
             let text = s.to_string();
-            text == active_ip
+            text == listen_ip
                 || text == super::relay::LISTEN_IP
                 || s.is_unspecified()
                 || s.is_multicast()
@@ -134,6 +133,10 @@ fn validate_servers(servers: &[IpAddr]) -> Result<(), String> {
         return Err("Не найдены исходные DNS-серверы Linux; настройки сохранены".into());
     }
     Ok(())
+}
+
+fn validate_servers(servers: &[IpAddr]) -> Result<(), String> {
+    validate_servers_for_ip(servers, &super::relay::listen_ip())
 }
 
 fn run(args: &[String]) -> Result<String, String> {
@@ -189,12 +192,13 @@ pub fn is_target(name: &str) -> bool {
 }
 
 fn file_plan(original: &[u8]) -> Result<Plan, String> {
+    file_plan_for_ip(original, &super::relay::listen_ip())
+}
+
+fn file_plan_for_ip(original: &[u8], listen_ip: &str) -> Result<Plan, String> {
     let text = std::str::from_utf8(original).map_err(|_| "resolv.conf не является UTF-8")?;
     let mut servers = Vec::new();
-    let mut applied = format!(
-        "# ANTIGRAVITY-BYPASS-RUSSIA\nnameserver {}\n",
-        super::relay::listen_ip()
-    );
+    let mut applied = format!("# ANTIGRAVITY-BYPASS-RUSSIA\nnameserver {}\n", listen_ip);
     for line in text.split_inclusive('\n') {
         let fields: Vec<_> = line
             .split('#')
@@ -215,7 +219,7 @@ fn file_plan(original: &[u8]) -> Result<Plan, String> {
             applied.push_str(line);
         }
     }
-    validate_servers(&servers)?;
+    validate_servers_for_ip(&servers, listen_ip)?;
     Ok(Plan {
         servers,
         backend: Backend::File {
@@ -299,9 +303,45 @@ fn resolv_conf_uses_resolved(path: &Path) -> bool {
     )
 }
 
+fn refresh_file_plan_if_original(
+    plan: &Plan,
+    resolv_path: &Path,
+    listen_ip: &str,
+) -> Result<Option<Plan>, String> {
+    let Backend::File { original, applied } = &plan.backend else {
+        return Ok(None);
+    };
+    let current = fs::read(resolv_path).map_err(|e| e.to_string())?;
+    if &current != original {
+        return Ok(None);
+    }
+    let fresh = file_plan_for_ip(original, listen_ip)?;
+    let Backend::File {
+        applied: new_applied,
+        ..
+    } = &fresh.backend
+    else {
+        return Ok(None);
+    };
+    Ok((new_applied != applied).then_some(fresh))
+}
+
 pub fn prepare(if_index: u32) -> Result<(), String> {
     if let Some(plan) = read_plan()? {
-        return validate_current(&plan);
+        validate_current(&plan)?;
+        if let Some(refreshed) = refresh_file_plan_if_original(
+            &plan,
+            Path::new("/etc/resolv.conf"),
+            &super::relay::listen_ip(),
+        )? {
+            crate::system::fs_utils::robust_write_file(
+                &state_path(),
+                &serde_json::to_vec(&refreshed).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+            invalidate_plan_cache();
+        }
+        return Ok(());
     }
     let path = Path::new("/etc/resolv.conf");
     let plan = if if_index > 0
@@ -723,5 +763,48 @@ mod tests {
         fs::remove_file(&path).unwrap();
         assert!(load().is_none());
         assert_eq!(reads.get(), 2);
+    }
+
+    #[test]
+    fn file_plan_refreshes_when_resolv_conf_matches_original_and_listen_ip_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let resolv = dir.path().join("resolv.conf");
+        let original = b"nameserver 192.0.2.1\n";
+        fs::write(&resolv, original).unwrap();
+
+        let old_plan = file_plan_for_ip(original, "127.0.0.55").unwrap();
+        // Same listen IP -> no rewrite needed.
+        assert!(
+            refresh_file_plan_if_original(&old_plan, &resolv, "127.0.0.55")
+                .unwrap()
+                .is_none()
+        );
+
+        // Pool switched to 127.0.0.56 while /etc/resolv.conf still equals original -> refresh plan.
+        let refreshed = refresh_file_plan_if_original(&old_plan, &resolv, "127.0.0.56")
+            .unwrap()
+            .expect("plan should refresh when listen_ip changes");
+        let Backend::File {
+            original: saved_orig,
+            applied,
+        } = refreshed.backend
+        else {
+            panic!("expected Backend::File");
+        };
+        assert_eq!(saved_orig, original);
+        assert!(String::from_utf8(applied)
+            .unwrap()
+            .contains("nameserver 127.0.0.56\n"));
+
+        // If /etc/resolv.conf is already in applied state (not original), do not overwrite plan.
+        let Backend::File { applied, .. } = &old_plan.backend else {
+            panic!();
+        };
+        fs::write(&resolv, applied).unwrap();
+        assert!(
+            refresh_file_plan_if_original(&old_plan, &resolv, "127.0.0.56")
+                .unwrap()
+                .is_none()
+        );
     }
 }
