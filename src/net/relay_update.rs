@@ -14,6 +14,7 @@ impl RelayUpdate {
             super::relay::iface_conf_path(),
             super::relay::upstream_conf_path(),
             super::relay::mode_conf_path(),
+            super::relay::listen_conf_path(),
             #[cfg(target_os = "linux")]
             super::linux_dns::state_path(),
         ];
@@ -77,14 +78,26 @@ fn restore_settings(settings: Vec<Setting>) -> Result<(), String> {
     Ok(())
 }
 
+/// True only when an existing installation is genuinely healthy and must be
+/// preserved via rollback if replacement startup fails (#76). Requires active
+/// non-retired DNS rules, zero retired legacy rules (e.g. `37.230.192.51`), and
+/// a live previous relay answering on its DNS port.
+pub(super) fn is_previously_healthy(
+    non_retired_rules: usize,
+    retired_rules: usize,
+    old_relay_alive: bool,
+) -> bool {
+    non_retired_rules > 0 && retired_rules == 0 && old_relay_alive
+}
+
 pub(super) fn allow_relay_fallback(
     startup: Result<(), String>,
-    has_previous_dns: bool,
+    previously_healthy: bool,
     fallback_supported: bool,
 ) -> Result<Option<String>, String> {
     match startup {
         Ok(()) => Ok(None),
-        Err(error) if has_previous_dns || !fallback_supported => Err(error),
+        Err(error) if previously_healthy || !fallback_supported => Err(error),
         Err(error) => Ok(Some(error)),
     }
 }
@@ -143,5 +156,26 @@ mod tests {
             failure().map(|_| None)
         );
         assert_eq!(allow_relay_fallback(Ok(()), true, true), Ok(None));
+    }
+
+    #[test]
+    fn broken_or_retired_previous_install_does_not_block_fallback_into_mismatch() {
+        // #76: 36 retired NRPT rules (37.230.192.51) and dead port 53 -> NOT healthy.
+        assert!(!is_previously_healthy(0, 36, false));
+        // Non-retired rules exist, but old relay does not answer port 53 -> NOT healthy.
+        assert!(!is_previously_healthy(36, 0, false));
+        // Mixed retired + active rules even if relay responds -> NOT healthy (needs cleanup).
+        assert!(!is_previously_healthy(30, 5, true));
+        // Fresh install -> NOT healthy.
+        assert!(!is_previously_healthy(0, 0, false));
+        // Healthy existing setup: live old relay AND non-retired rules only.
+        assert!(is_previously_healthy(36, 0, true));
+
+        // Upgrading over broken v3.0.1 (#76) allows fallback instead of rolling back.
+        let previously_healthy = is_previously_healthy(0, 36, false);
+        assert_eq!(
+            allow_relay_fallback(Err("port 53 blocked".into()), previously_healthy, true),
+            Ok(Some("port 53 blocked".into()))
+        );
     }
 }

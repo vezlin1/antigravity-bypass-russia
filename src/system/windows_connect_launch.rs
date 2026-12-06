@@ -11,6 +11,102 @@ use std::time::{Duration, Instant};
 
 pub const FLAG: &str = "--connect-launch";
 
+/// Hosts excluded from the ephemeral local CONNECT proxy so OAuth token refreshes
+/// never fail with `proxyconnect tcp: connection refused` if the launcher exits (#70).
+pub const CONNECT_NO_PROXY: &str =
+    "localhost,127.0.0.1,::1,oauth2.googleapis.com,accounts.google.com";
+
+/// Lightweight Windows Job Object wrapper that tracks every process in the launched
+/// Antigravity process tree (Electron launcher + renderer + `language_server`) so the
+/// ephemeral CONNECT proxy stays alive until the last descendant exits (#70).
+mod job_object {
+    use std::ffi::c_void;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::HANDLE;
+
+    const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION: u32 = 1;
+
+    #[repr(C)]
+    struct JobObjectBasicAccountingInformation {
+        total_user_time: i64,
+        total_kernel_time: i64,
+        this_period_total_user_time: i64,
+        this_period_total_kernel_time: i64,
+        total_page_fault_count: u32,
+        total_processes: u32,
+        active_processes: u32,
+        total_terminated_processes: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(security_attributes: *const c_void, name: *const u16) -> HANDLE;
+        fn AssignProcessToJobObject(job: HANDLE, process: HANDLE) -> i32;
+        fn QueryInformationJobObject(
+            job: HANDLE,
+            info_class: u32,
+            info: *mut c_void,
+            info_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    pub(super) struct ProcessJob(OwnedHandle);
+
+    impl ProcessJob {
+        pub(super) fn create() -> Option<Self> {
+            let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if raw.is_null() {
+                None
+            } else {
+                Some(Self(unsafe { OwnedHandle::from_raw_handle(raw) }))
+            }
+        }
+
+        pub(super) fn assign(&self, process_handle: HANDLE) -> bool {
+            unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), process_handle) != 0 }
+        }
+
+        pub(super) fn active_processes(&self) -> Option<u32> {
+            let mut info: JobObjectBasicAccountingInformation = unsafe { std::mem::zeroed() };
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.0.as_raw_handle(),
+                    JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
+                    (&mut info as *mut JobObjectBasicAccountingInformation).cast(),
+                    std::mem::size_of::<JobObjectBasicAccountingInformation>() as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            (ok != 0).then_some(info.active_processes)
+        }
+    }
+}
+
+struct LaunchedApp {
+    child: Child,
+    job: Option<job_object::ProcessJob>,
+}
+
+impl LaunchedApp {
+    fn has_active_processes(&self) -> bool {
+        self.job
+            .as_ref()
+            .and_then(job_object::ProcessJob::active_processes)
+            .is_some_and(|count| count > 0)
+    }
+
+    fn wait_until_tree_exits(mut self) -> Result<(), String> {
+        self.child.wait().map_err(|error| error.to_string())?;
+        // Keep the local CONNECT proxy alive while child processes (e.g. Electron
+        // workers or `language_server`) outlive the initial launcher PID (#70).
+        while self.has_active_processes() {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        Ok(())
+    }
+}
+
 pub enum DesktopLaunch {
     Started,
     AlreadyRunning,
@@ -162,7 +258,7 @@ fn launch_in_session(kind: &str, installed: bool) -> Result<DesktopLaunch, Strin
 }
 
 /// The Antigravity App or IDE, started with the local proxy.
-fn start() -> Result<Child, String> {
+fn start() -> Result<LaunchedApp, String> {
     let executable = desktop_app().ok_or("Antigravity App или IDE не найдены")?;
     if !super::file_lock::running_applications(std::slice::from_ref(&executable))?.is_empty() {
         return Err("Закройте открытый Antigravity перед запуском через CONNECT".into());
@@ -186,7 +282,7 @@ fn start() -> Result<Child, String> {
     command
         .env("HTTP_PROXY", &proxy)
         .env("HTTPS_PROXY", &proxy)
-        .env("NO_PROXY", "localhost,127.0.0.1,::1")
+        .env("NO_PROXY", CONNECT_NO_PROXY)
         .env_remove("ALL_PROXY");
     if vpn_fallback {
         command.env(
@@ -194,12 +290,19 @@ fn start() -> Result<Child, String> {
             "https://daily-cloudcode-pa.googleapis.com",
         );
     }
+    let job = job_object::ProcessJob::create();
     let mut child = command.spawn().map_err(|e| e.to_string())?;
+    let assigned_job = job.filter(|j| j.assign(child.as_raw_handle()));
     std::thread::sleep(Duration::from_millis(350));
-    if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+    let exited_early = child.try_wait().map_err(|e| e.to_string())?.is_some();
+    let launched = LaunchedApp {
+        child,
+        job: assigned_job,
+    };
+    if exited_early && !launched.has_active_processes() {
         return Err("Клиент завершил запуск, проверьте уже открытые экземпляры".into());
     }
-    Ok(child)
+    Ok(launched)
 }
 
 pub fn run(args: &[OsString]) -> Result<(), String> {
@@ -249,6 +352,66 @@ pub fn run(args: &[OsString]) -> Result<(), String> {
             crate::net::relay::log_event(&format!("Подтверждение запуска CONNECT: {error}"));
         }
     }
-    started?.wait().map_err(|error| error.to_string())?;
+    started?.wait_until_tree_exits()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connect_no_proxy_excludes_loopback_and_google_oauth_hosts() {
+        let items: Vec<&str> = CONNECT_NO_PROXY.split(',').collect();
+        for required in [
+            "localhost",
+            "127.0.0.1",
+            "::1",
+            "oauth2.googleapis.com",
+            "accounts.google.com",
+        ] {
+            assert!(
+                items.contains(&required),
+                "CONNECT_NO_PROXY missing {required}: {CONNECT_NO_PROXY}"
+            );
+        }
+    }
+
+    #[test]
+    fn job_object_tracks_child_tree_past_initial_launcher_exit() {
+        use std::os::windows::process::CommandExt;
+        let job = job_object::ProcessJob::create().expect("CreateJobObjectW should succeed");
+        // Spawn a parent PowerShell launcher that spawns a background child sleeping
+        // ~1.5s and then exits immediately (mimicking Electron launcher + language_server).
+        let child = super::powershell::command()
+            .unwrap()
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Milliseconds 150; Start-Process -NoNewWindow -FilePath powershell.exe -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Milliseconds 1200'",
+            ])
+            .creation_flags(0x0800_0000)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(job.assign(child.as_raw_handle()));
+        let started = Instant::now();
+        let launched = LaunchedApp {
+            child,
+            job: Some(job),
+        };
+        launched.wait_until_tree_exits().unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(1000),
+            "Job Object returned too early ({elapsed:?}) before background child exited"
+        );
+        assert!(
+            elapsed < Duration::from_secs(15),
+            "Job Object waited unexpectedly long ({elapsed:?})"
+        );
+    }
 }

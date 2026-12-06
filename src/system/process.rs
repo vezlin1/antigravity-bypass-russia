@@ -499,43 +499,593 @@ pub fn terminate_image_tree(
     Ok(())
 }
 
-/// Names of other programs bound to UDP `port` on `address` or on the
-/// wildcard address, as "name (PID n)". Used to say which program blocks
-/// the local DNS relay (AdGuard, VPN DNS filters, dnsmasq…). Best effort:
-/// an empty list means the owner could not be determined.
-pub fn udp_port_owners(address: std::net::Ipv4Addr, port: u16) -> Vec<String> {
+/// Detailed owner of a local UDP port (e.g. port 53) or foreign service process.
+/// `executable_path` is strictly for local UI guidance and MUST NOT be serialized
+/// raw into public `diagnostics.json`; use `safe_label()` / `safe_json_summary()`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UdpPortOwner {
+    pub pid: u32,
+    pub name: String,
+    pub bind_addr: std::net::Ipv4Addr,
+    pub executable_path: Option<std::path::PathBuf>,
+    pub is_our_service: bool,
+    pub is_foreign_ag_dns: bool,
+    pub windows_services: Vec<String>,
+    pub path_category: &'static str,
+}
+
+impl UdpPortOwner {
+    /// Privacy-safe summary label suitable for public `diagnostics.json`.
+    /// Never exposes raw user paths or usernames.
+    pub fn safe_label(&self) -> String {
+        let base = sanitize_owner_name(&self.name);
+        let base = if base.is_empty() {
+            format!("PID {}", self.pid)
+        } else {
+            base
+        };
+        if self.is_foreign_ag_dns {
+            return format!("{base} [foreign:{}] (PID {})", self.path_category, self.pid);
+        }
+        if !self.windows_services.is_empty() {
+            let services: Vec<_> = self
+                .windows_services
+                .iter()
+                .map(|s| sanitize_owner_name(s))
+                .filter(|s| !s.is_empty())
+                .take(4)
+                .collect();
+            if !services.is_empty() {
+                return format!("{base} [{}] (PID {})", services.join(","), self.pid);
+            }
+        }
+        if base == format!("PID {}", self.pid) {
+            base
+        } else {
+            format!("{base} (PID {})", self.pid)
+        }
+    }
+
+    /// Detailed guidance label for local interactive UI (includes full path and Windows service names).
+    pub fn ui_label(&self) -> String {
+        let mut details = Vec::new();
+        if self.is_foreign_ag_dns {
+            if let Some(path) = &self.executable_path {
+                details.push(format!("сторонний обход: {}", path.display()));
+            } else {
+                details.push("сторонний экземпляр ag_dns".into());
+            }
+        } else if !self.windows_services.is_empty() {
+            let formatted: Vec<_> = self
+                .windows_services
+                .iter()
+                .map(|s| {
+                    if s.eq_ignore_ascii_case("SharedAccess") {
+                        "SharedAccess / ICS (Общий доступ к подключению к Интернету)".to_string()
+                    } else {
+                        s.clone()
+                    }
+                })
+                .collect();
+            details.push(format!("служба Windows: {}", formatted.join(", ")));
+        } else if let Some(path) = &self.executable_path {
+            if !path.as_os_str().is_empty() {
+                details.push(path.display().to_string());
+            }
+        }
+        if self.bind_addr != std::net::Ipv4Addr::UNSPECIFIED {
+            details.push(format!("адрес {}", self.bind_addr));
+        } else {
+            details.push("адрес 0.0.0.0".into());
+        }
+        let name = if self.name.is_empty() {
+            "неизвестная программа"
+        } else {
+            &self.name
+        };
+        if details.is_empty() {
+            format!("{name} (PID {})", self.pid)
+        } else {
+            format!("{name} (PID {}, {})", self.pid, details.join("; "))
+        }
+    }
+
+    /// Privacy-safe structured object suitable for public `diagnostics.json`.
+    #[allow(dead_code)]
+    pub fn safe_json_summary(&self) -> serde_json::Value {
+        let name = sanitize_owner_name(&self.name);
+        let services: Vec<_> = self
+            .windows_services
+            .iter()
+            .map(|s| sanitize_owner_name(s))
+            .filter(|s| !s.is_empty())
+            .take(8)
+            .collect();
+        serde_json::json!({
+            "name": if name.is_empty() { "unknown".to_string() } else { name },
+            "pid": self.pid,
+            "bind_addr": self.bind_addr.to_string(),
+            "path_category": self.path_category,
+            "is_our_service": self.is_our_service,
+            "is_foreign_ag_dns": self.is_foreign_ag_dns,
+            "services": services,
+        })
+    }
+}
+
+/// Maps an executable path into a closed, privacy-safe category for public JSON diagnostics.
+pub fn classify_path_category(
+    path: Option<&std::path::Path>,
+    our_exe: &std::path::Path,
+) -> &'static str {
+    let Some(path) = path else {
+        return "unknown";
+    };
+    if path.as_os_str().is_empty() {
+        return "unknown";
+    }
+    #[cfg(windows)]
+    if same_image_path(path, our_exe) {
+        return "our_service";
+    }
+    #[cfg(not(windows))]
+    if path == our_exe {
+        return "our_service";
+    }
+    let normalized = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    if normalized.contains("/windows/system32/") || normalized.contains("/windows/syswow64/") {
+        "windows_system"
+    } else if normalized.contains("/program files/") || normalized.contains("/program files (x86)/")
+    {
+        "program_files"
+    } else if normalized.contains("/programdata/") {
+        "program_data"
+    } else if normalized.contains("/appdata/local/temp/")
+        || normalized.contains("/temp/")
+        || normalized.starts_with("/tmp/")
+    {
+        "temp"
+    } else if normalized.contains("/users/") || normalized.contains("/home/") {
+        "user_profile"
+    } else if normalized.starts_with("/usr/")
+        || normalized.starts_with("/bin/")
+        || normalized.starts_with("/sbin/")
+        || normalized.starts_with("/system/")
+    {
+        "system_bin"
+    } else if normalized.starts_with("/library/")
+        || normalized.starts_with("/opt/")
+        || normalized.starts_with("/var/lib/")
+    {
+        "system_app"
+    } else {
+        "other_local"
+    }
+}
+
+/// Returns whether a process with `image_name` (e.g. `winws.exe`) is currently running.
+#[allow(dead_code)]
+pub fn process_running_by_name(image_name: &str) -> bool {
     #[cfg(windows)]
     {
-        windows_udp_owners(address, port)
+        let own_pid = std::process::id();
+        process_entries()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| matches_image(entry, image_name, own_pid))
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(read_dir) = std::fs::read_dir("/proc") else {
+            return false;
+        };
+        let own_pid = std::process::id();
+        for entry in read_dir.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if pid == own_pid {
+                continue;
+            }
+            if let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) {
+                if comm.trim().eq_ignore_ascii_case(image_name) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::system::command::output("pgrep", ["-x", image_name])
+            .is_ok_and(|out| out.status.code() == Some(0))
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = image_name;
+        false
+    }
+}
+
+/// Detects any running `ag_dns.exe` / `ag_dns` launched from a directory OTHER than
+/// our own `service::installed_exe()` (#92, #98). Pure read-only detection; never kills.
+pub fn foreign_ag_dns_processes() -> Vec<UdpPortOwner> {
+    let our_exe = crate::system::service::installed_exe();
+    let expected_name = crate::system::service::EXE_NAME;
+    #[cfg(windows)]
+    {
+        let own_pid = std::process::id();
+        let Ok(processes) = snapshot() else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        for process in processes {
+            if process.pid == 0 || process.pid == own_pid {
+                continue;
+            }
+            let Some(file_name) = process.executable.file_name() else {
+                continue;
+            };
+            let name = file_name.to_string_lossy().into_owned();
+            if !name.eq_ignore_ascii_case(expected_name) {
+                continue;
+            }
+            if same_image_path(&process.executable, &our_exe) {
+                continue;
+            }
+            let path_category = classify_path_category(Some(&process.executable), &our_exe);
+            found.push(UdpPortOwner {
+                pid: process.pid,
+                name,
+                bind_addr: std::net::Ipv4Addr::UNSPECIFIED,
+                executable_path: Some(process.executable),
+                is_our_service: false,
+                is_foreign_ag_dns: true,
+                windows_services: Vec::new(),
+                path_category,
+            });
+        }
+        found
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let own_pid = std::process::id();
+        let Ok(read_dir) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        for entry in read_dir.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if pid == own_pid {
+                continue;
+            }
+            let Ok(exe) = std::fs::read_link(entry.path().join("exe")) else {
+                continue;
+            };
+            let Some(name) = exe.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            if !name.eq_ignore_ascii_case(expected_name) {
+                continue;
+            }
+            if exe == our_exe
+                || exe.to_string_lossy() == format!("{} (deleted)", our_exe.display())
+            {
+                continue;
+            }
+            let path_category = classify_path_category(Some(&exe), &our_exe);
+            found.push(UdpPortOwner {
+                pid,
+                name,
+                bind_addr: std::net::Ipv4Addr::UNSPECIFIED,
+                executable_path: Some(exe),
+                is_our_service: false,
+                is_foreign_ag_dns: true,
+                windows_services: Vec::new(),
+                path_category,
+            });
+        }
+        found
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (our_exe, expected_name);
+        Vec::new()
+    }
+}
+
+/// Detailed owners bound to UDP `port` on `address` or `0.0.0.0`.
+pub fn udp_port_owners_detailed(address: std::net::Ipv4Addr, port: u16) -> Vec<UdpPortOwner> {
+    #[cfg(windows)]
+    {
+        windows_udp_owners_detailed(address, port)
     }
     #[cfg(target_os = "linux")]
     {
         crate::system::command::output("ss", ["-H", "-l", "-u", "-n", "-p"])
             .ok()
             .filter(|out| out.status.success())
-            .map(|out| parse_ss_owners(&String::from_utf8_lossy(&out.stdout), address, port))
+            .map(|out| {
+                parse_ss_owners_detailed(&String::from_utf8_lossy(&out.stdout), address, port)
+            })
             .unwrap_or_default()
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::system::command::output("lsof", ["-nP", &format!("-iUDP:{port}"), "-Fpcn"])
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| {
+                parse_lsof_udp_owners(&String::from_utf8_lossy(&out.stdout), address, port)
+            })
+            .unwrap_or_default()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         let _ = (address, port);
         Vec::new()
     }
 }
 
-#[cfg(any(windows, target_os = "linux", test))]
-fn owner_label(name: &str, pid: u32) -> Option<String> {
-    let name: String = name
-        .chars()
+/// Names of other programs bound to UDP `port` on `address` or on the
+/// wildcard address, as "name (PID n)". Used to say which program blocks
+/// the local DNS relay (AdGuard, VPN DNS filters, dnsmasq…). Best effort:
+/// an empty list means the owner could not be determined.
+/// Returns privacy-safe labels only (safe for public `diagnostics.json`).
+pub fn udp_port_owners(address: std::net::Ipv4Addr, port: u16) -> Vec<String> {
+    let detailed = udp_port_owners_detailed(address, port);
+    let mut owners = Vec::new();
+    for owner in detailed {
+        let label = owner.safe_label();
+        if !owners.contains(&label) {
+            owners.push(label);
+        }
+    }
+    owners
+}
+
+fn sanitize_owner_name(name: &str) -> String {
+    name.chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' '))
         .take(64)
-        .collect();
-    let name = name.trim();
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+#[cfg(test)]
+fn owner_label(name: &str, pid: u32) -> Option<String> {
+    let name = sanitize_owner_name(name);
     (!name.is_empty()).then(|| format!("{name} (PID {pid})"))
 }
 
 #[cfg(windows)]
-fn windows_udp_owners(address: std::net::Ipv4Addr, port: u16) -> Vec<String> {
+mod windows_scm {
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+
+    const SC_MANAGER_CONNECT: u32 = 0x0001;
+    const SC_MANAGER_ENUMERATE_SERVICE: u32 = 0x0004;
+    const SERVICE_QUERY_STATUS: u32 = 0x0004;
+    const SERVICE_WIN32: u32 = 0x0000_0030;
+    const SERVICE_ACTIVE: u32 = 0x0000_0001;
+    const SERVICE_RUNNING: u32 = 0x0000_0004;
+    const SC_ENUM_PROCESS_INFO: u32 = 0;
+    const ERROR_MORE_DATA: i32 = 234;
+
+    #[repr(C)]
+    struct ServiceStatus {
+        dw_service_type: u32,
+        dw_current_state: u32,
+        dw_controls_accepted: u32,
+        dw_win32_exit_code: u32,
+        dw_service_specific_exit_code: u32,
+        dw_check_point: u32,
+        dw_wait_hint: u32,
+    }
+
+    #[repr(C)]
+    struct ServiceStatusProcess {
+        dw_service_type: u32,
+        dw_current_state: u32,
+        dw_controls_accepted: u32,
+        dw_win32_exit_code: u32,
+        dw_service_specific_exit_code: u32,
+        dw_check_point: u32,
+        dw_wait_hint: u32,
+        dw_process_id: u32,
+        dw_service_flags: u32,
+    }
+
+    #[repr(C)]
+    struct EnumServiceStatusProcessW {
+        lp_service_name: *mut u16,
+        lp_display_name: *mut u16,
+        service_status_process: ServiceStatusProcess,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenSCManagerW(
+            machine_name: *const u16,
+            database_name: *const u16,
+            desired_access: u32,
+        ) -> *mut c_void;
+        fn OpenServiceW(
+            sc_manager: *mut c_void,
+            service_name: *const u16,
+            desired_access: u32,
+        ) -> *mut c_void;
+        fn QueryServiceStatus(
+            service: *mut c_void,
+            service_status: *mut ServiceStatus,
+        ) -> i32;
+        fn EnumServicesStatusExW(
+            sc_manager: *mut c_void,
+            info_level: u32,
+            service_type: u32,
+            service_state: u32,
+            services: *mut u8,
+            buf_size: u32,
+            bytes_needed: *mut u32,
+            services_returned: *mut u32,
+            resume_handle: *mut u32,
+            group_name: *const u16,
+        ) -> i32;
+        fn CloseServiceHandle(handle: *mut c_void) -> i32;
+    }
+
+    struct ScHandle(*mut c_void);
+    impl Drop for ScHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseServiceHandle(self.0);
+                }
+            }
+        }
+    }
+
+    unsafe fn read_wide_z(ptr: *const u16) -> String {
+        if ptr.is_null() {
+            return String::new();
+        }
+        let mut len = 0usize;
+        while len < 512 && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+    }
+
+    pub(super) fn active_services_by_pid() -> HashMap<u32, Vec<String>> {
+        let mut map: HashMap<u32, Vec<String>> = HashMap::new();
+        let raw = unsafe {
+            OpenSCManagerW(
+                std::ptr::null(),
+                std::ptr::null(),
+                SC_MANAGER_ENUMERATE_SERVICE,
+            )
+        };
+        if raw.is_null() {
+            return map;
+        }
+        let scm = ScHandle(raw);
+        let mut bytes_needed = 0u32;
+        let mut returned = 0u32;
+        let mut resume = 0u32;
+        let ok = unsafe {
+            EnumServicesStatusExW(
+                scm.0,
+                SC_ENUM_PROCESS_INFO,
+                SERVICE_WIN32,
+                SERVICE_ACTIVE,
+                std::ptr::null_mut(),
+                0,
+                &mut bytes_needed,
+                &mut returned,
+                &mut resume,
+                std::ptr::null(),
+            )
+        };
+        if ok != 0
+            || std::io::Error::last_os_error().raw_os_error() != Some(ERROR_MORE_DATA)
+            || bytes_needed == 0
+        {
+            return map;
+        }
+        // u64 backing ensures pointer alignment on 32-bit and 64-bit Windows.
+        let mut buffer = vec![0u64; (bytes_needed as usize).div_ceil(8) + 16];
+        let buf_len = (buffer.len() * 8) as u32;
+        resume = 0;
+        returned = 0;
+        if unsafe {
+            EnumServicesStatusExW(
+                scm.0,
+                SC_ENUM_PROCESS_INFO,
+                SERVICE_WIN32,
+                SERVICE_ACTIVE,
+                buffer.as_mut_ptr().cast(),
+                buf_len,
+                &mut bytes_needed,
+                &mut returned,
+                &mut resume,
+                std::ptr::null(),
+            )
+        } == 0
+        {
+            return map;
+        }
+        let max_entries =
+            (buffer.len() * 8) / std::mem::size_of::<EnumServiceStatusProcessW>();
+        let entries = unsafe {
+            std::slice::from_raw_parts(
+                buffer.as_ptr().cast::<EnumServiceStatusProcessW>(),
+                (returned as usize).min(max_entries),
+            )
+        };
+        for entry in entries {
+            let pid = entry.service_status_process.dw_process_id;
+            if pid == 0 {
+                continue;
+            }
+            let name = unsafe { read_wide_z(entry.lp_service_name) };
+            if !name.is_empty() {
+                let list = map.entry(pid).or_default();
+                if !list.iter().any(|existing| existing.eq_ignore_ascii_case(&name)) {
+                    list.push(name);
+                }
+            }
+        }
+        map
+    }
+
+    pub(super) fn service_is_running(name: &str) -> bool {
+        let raw_scm =
+            unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
+        if raw_scm.is_null() {
+            return false;
+        }
+        let scm = ScHandle(raw_scm);
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let raw_svc = unsafe { OpenServiceW(scm.0, wide.as_ptr(), SERVICE_QUERY_STATUS) };
+        if raw_svc.is_null() {
+            return false;
+        }
+        let svc = ScHandle(raw_svc);
+        let mut status: ServiceStatus = unsafe { std::mem::zeroed() };
+        let queried = unsafe { QueryServiceStatus(svc.0, &mut status) };
+        queried != 0 && status.dw_current_state == SERVICE_RUNNING
+    }
+}
+
+/// Checks whether a Windows service or kernel driver (e.g. `SharedAccess`, `zapret`, `WinDivert`)
+/// is currently in `SERVICE_RUNNING` state.
+#[cfg(windows)]
+pub fn windows_service_active(service_name: &str) -> bool {
+    windows_scm::service_is_running(service_name)
+}
+
+#[cfg(windows)]
+fn windows_udp_owners_detailed(
+    address: std::net::Ipv4Addr,
+    port: u16,
+) -> Vec<UdpPortOwner> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetExtendedUdpTable, MIB_UDPROW_OWNER_PID, UDP_TABLE_OWNER_PID,
     };
@@ -577,33 +1127,55 @@ fn windows_udp_owners(address: std::net::Ipv4Addr, port: u16) -> Vec<String> {
             count.min((buffer.len() - 1) * 4 / std::mem::size_of::<MIB_UDPROW_OWNER_PID>()),
         )
     };
-    let pids: Vec<u32> = rows
-        .iter()
-        .filter(|row| {
-            let local = std::net::Ipv4Addr::from(u32::from_be(row.dwLocalAddr));
-            u16::from_be(row.dwLocalPort as u16) == port
-                && (local == address || local.is_unspecified())
-                && row.dwOwningPid != std::process::id()
-        })
-        .map(|row| row.dwOwningPid)
-        .collect();
-    if pids.is_empty() {
+    let mut bindings: Vec<(u32, std::net::Ipv4Addr)> = Vec::new();
+    for row in rows {
+        let local = std::net::Ipv4Addr::from(u32::from_be(row.dwLocalAddr));
+        if u16::from_be(row.dwLocalPort as u16) == port
+            && (local == address || local.is_unspecified())
+            && row.dwOwningPid != std::process::id()
+        {
+            let pair = (row.dwOwningPid, local);
+            if !bindings.contains(&pair) {
+                bindings.push(pair);
+            }
+        }
+    }
+    if bindings.is_empty() {
         return Vec::new();
     }
     let processes = snapshot().unwrap_or_default();
+    let services_by_pid = windows_scm::active_services_by_pid();
+    let our_exe = crate::system::service::installed_exe();
+    let service_exe_name = crate::system::service::EXE_NAME;
     let mut owners = Vec::new();
-    for pid in pids {
-        let name = processes
-            .iter()
-            .find(|process| process.pid == pid)
-            .and_then(|process| process.executable.file_name())
-            .map(|name| name.to_string_lossy().into_owned())
+    for (pid, bind_addr) in bindings {
+        let process = processes.iter().find(|process| process.pid == pid);
+        let executable_path = process
+            .map(|p| p.executable.clone())
+            .filter(|p| !p.as_os_str().is_empty());
+        let name = executable_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "неизвестная программа".into());
-        if let Some(label) = owner_label(&name, pid).or_else(|| Some(format!("PID {pid}"))) {
-            if !owners.contains(&label) {
-                owners.push(label);
-            }
-        }
+        let is_our_service = executable_path
+            .as_deref()
+            .is_some_and(|p| same_image_path(p, &our_exe));
+        let is_foreign_ag_dns = name.eq_ignore_ascii_case(service_exe_name)
+            && executable_path.is_some()
+            && !is_our_service;
+        let path_category = classify_path_category(executable_path.as_deref(), &our_exe);
+        let windows_services = services_by_pid.get(&pid).cloned().unwrap_or_default();
+        owners.push(UdpPortOwner {
+            pid,
+            name,
+            bind_addr,
+            executable_path,
+            is_our_service,
+            is_foreign_ag_dns,
+            windows_services,
+            path_category,
+        });
     }
     owners
 }
@@ -611,7 +1183,13 @@ fn windows_udp_owners(address: std::net::Ipv4Addr, port: u16) -> Vec<String> {
 /// Parses `ss -H -l -u -n -p` lines such as
 /// `UNCONN 0 0 127.0.0.53%lo:53 0.0.0.0:* users:(("systemd-resolve",pid=612,fd=13))`.
 #[cfg(any(target_os = "linux", test))]
-fn parse_ss_owners(text: &str, address: std::net::Ipv4Addr, port: u16) -> Vec<String> {
+fn parse_ss_owners_detailed(
+    text: &str,
+    address: std::net::Ipv4Addr,
+    port: u16,
+) -> Vec<UdpPortOwner> {
+    let our_exe = crate::system::service::installed_exe();
+    let expected_name = crate::system::service::EXE_NAME;
     let mut owners = Vec::new();
     for line in text.lines() {
         let mut fields = line.split_whitespace();
@@ -625,13 +1203,14 @@ fn parse_ss_owners(text: &str, address: std::net::Ipv4Addr, port: u16) -> Vec<St
             continue;
         }
         let host = host.split('%').next().unwrap_or_default();
-        let matches = host == "*"
-            || host
-                .parse::<std::net::Ipv4Addr>()
-                .is_ok_and(|ip| ip == address || ip.is_unspecified());
-        if !matches {
-            continue;
-        }
+        let bind_addr = if host == "*" {
+            std::net::Ipv4Addr::UNSPECIFIED
+        } else {
+            match host.parse::<std::net::Ipv4Addr>() {
+                Ok(ip) if ip == address || ip.is_unspecified() => ip,
+                _ => continue,
+            }
+        };
         let Some(users) = line.split_once("users:((").map(|(_, rest)| rest) else {
             continue;
         };
@@ -641,13 +1220,113 @@ fn parse_ss_owners(text: &str, address: std::net::Ipv4Addr, port: u16) -> Vec<St
             let pid = parts
                 .find_map(|part| part.strip_prefix("pid="))
                 .and_then(|pid| pid.trim_end_matches(')').parse::<u32>().ok());
-            if let Some(label) = pid
-                .filter(|pid| *pid != std::process::id())
-                .and_then(|pid| owner_label(name, pid))
+            let Some(pid) = pid.filter(|pid| *pid != std::process::id()) else {
+                continue;
+            };
+            let clean = sanitize_owner_name(name);
+            if clean.is_empty() {
+                continue;
+            }
+            #[cfg(target_os = "linux")]
+            let executable_path = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+            #[cfg(not(target_os = "linux"))]
+            let executable_path: Option<std::path::PathBuf> = None;
+            let is_our_service = executable_path.as_deref().is_some_and(|exe| {
+                exe == our_exe
+                    || exe.to_string_lossy() == format!("{} (deleted)", our_exe.display())
+            });
+            let is_foreign_ag_dns = clean.eq_ignore_ascii_case(expected_name)
+                && executable_path.is_some()
+                && !is_our_service;
+            let path_category = classify_path_category(executable_path.as_deref(), &our_exe);
+            let owner = UdpPortOwner {
+                pid,
+                name: clean,
+                bind_addr,
+                executable_path,
+                is_our_service,
+                is_foreign_ag_dns,
+                windows_services: Vec::new(),
+                path_category,
+            };
+            if !owners
+                .iter()
+                .any(|o: &UdpPortOwner| o.pid == owner.pid && o.bind_addr == owner.bind_addr)
             {
-                if !owners.contains(&label) {
-                    owners.push(label);
+                owners.push(owner);
+            }
+        }
+    }
+    owners
+}
+
+#[cfg(test)]
+fn parse_ss_owners(text: &str, address: std::net::Ipv4Addr, port: u16) -> Vec<String> {
+    let mut owners = Vec::new();
+    for owner in parse_ss_owners_detailed(text, address, port) {
+        let label = owner.safe_label();
+        if !owners.contains(&label) {
+            owners.push(label);
+        }
+    }
+    owners
+}
+
+/// Parses `lsof -nP -iUDP:<port> -Fpcn` records on macOS.
+#[cfg(any(target_os = "macos", test))]
+fn parse_lsof_udp_owners(
+    text: &str,
+    address: std::net::Ipv4Addr,
+    port: u16,
+) -> Vec<UdpPortOwner> {
+    let mut owners = Vec::new();
+    let mut cur_pid: Option<u32> = None;
+    let mut cur_name = String::new();
+    for line in text.lines() {
+        if let Some(pid_str) = line.strip_prefix('p') {
+            cur_pid = pid_str.trim().parse::<u32>().ok();
+            cur_name.clear();
+        } else if let Some(cmd) = line.strip_prefix('c') {
+            cur_name = sanitize_owner_name(cmd);
+        } else if let Some(net) = line.strip_prefix('n') {
+            let Some(pid) = cur_pid.filter(|p| *p != std::process::id()) else {
+                continue;
+            };
+            let local = net.split("->").next().unwrap_or(net).trim();
+            let Some((host, local_port)) = local.rsplit_once(':') else {
+                continue;
+            };
+            if local_port.parse::<u16>().ok() != Some(port) {
+                continue;
+            }
+            let bind_addr = if host == "*" {
+                std::net::Ipv4Addr::UNSPECIFIED
+            } else {
+                match host.parse::<std::net::Ipv4Addr>() {
+                    Ok(ip) if ip == address || ip.is_unspecified() => ip,
+                    _ => continue,
                 }
+            };
+            let name = if cur_name.is_empty() {
+                "unknown".to_string()
+            } else {
+                cur_name.clone()
+            };
+            let owner = UdpPortOwner {
+                pid,
+                name,
+                bind_addr,
+                executable_path: None,
+                is_our_service: false,
+                is_foreign_ag_dns: false,
+                windows_services: Vec::new(),
+                path_category: "unknown",
+            };
+            if !owners
+                .iter()
+                .any(|o: &UdpPortOwner| o.pid == owner.pid && o.bind_addr == owner.bind_addr)
+            {
+                owners.push(owner);
             }
         }
     }
@@ -681,6 +1360,80 @@ mod port_owner_tests {
             owner_label("Ad\u{7}Guard\nSvc.exe", 5).unwrap(),
             "AdGuardSvc.exe (PID 5)"
         );
+    }
+
+    #[test]
+    fn port_owner_formatting_keeps_paths_out_of_json_and_exposes_them_in_ui() {
+        let our_exe = std::path::Path::new(r"C:\ProgramData\AntigravityBypassRussia\ag_dns.exe");
+        let foreign_path =
+            std::path::PathBuf::from(r"C:\Users\SECRET_ALICE\Downloads\ag_unlocker\ag_dns.exe");
+        let category = classify_path_category(Some(&foreign_path), our_exe);
+        assert_eq!(category, "user_profile");
+        assert_eq!(
+            classify_path_category(Some(std::path::Path::new(r"C:\Windows\System32\svchost.exe")), our_exe),
+            "windows_system"
+        );
+        assert_eq!(
+            classify_path_category(Some(std::path::Path::new(r"C:\Program Files\AdGuard\AdGuardSvc.exe")), our_exe),
+            "program_files"
+        );
+
+        let foreign = UdpPortOwner {
+            pid: 19164,
+            name: "ag_dns.exe".into(),
+            bind_addr: std::net::Ipv4Addr::new(127, 0, 0, 53),
+            executable_path: Some(foreign_path.clone()),
+            is_our_service: false,
+            is_foreign_ag_dns: true,
+            windows_services: Vec::new(),
+            path_category: category,
+        };
+        let safe = foreign.safe_label();
+        assert_eq!(safe, "ag_dns.exe [foreign:user_profile] (PID 19164)");
+        assert!(!safe.contains("SECRET_ALICE"));
+        let json = foreign.safe_json_summary().to_string();
+        assert!(!json.contains("SECRET_ALICE"), "{json}");
+        assert!(json.contains("user_profile"), "{json}");
+        assert!(json.contains("\"is_foreign_ag_dns\":true"), "{json}");
+        let ui = foreign.ui_label();
+        assert!(ui.contains("SECRET_ALICE"), "{ui}");
+        assert!(ui.contains("127.0.0.53"), "{ui}");
+
+        let svchost = UdpPortOwner {
+            pid: 3168,
+            name: "svchost.exe".into(),
+            bind_addr: std::net::Ipv4Addr::UNSPECIFIED,
+            executable_path: Some(std::path::PathBuf::from(r"C:\Windows\System32\svchost.exe")),
+            is_our_service: false,
+            is_foreign_ag_dns: false,
+            windows_services: vec!["SharedAccess".into()],
+            path_category: "windows_system",
+        };
+        assert_eq!(svchost.safe_label(), "svchost.exe [SharedAccess] (PID 3168)");
+        assert!(svchost.ui_label().contains("ICS"));
+    }
+
+    #[test]
+    fn lsof_udp_parser_detects_matching_and_wildcard_bindings() {
+        let output = "p412\ncdnscrypt-proxy\nn127.0.0.1:53\np900\ncmDNSResponder\nn*:5353\np901\ncAdGuard\nn*:53\n";
+        let owners = parse_lsof_udp_owners(output, "127.0.0.1".parse().unwrap(), 53);
+        assert_eq!(owners.len(), 2);
+        assert_eq!(owners[0].safe_label(), "dnscrypt-proxy (PID 412)");
+        assert_eq!(owners[1].safe_label(), "AdGuard (PID 901)");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_scm_enumerates_running_services() {
+        let services = windows_scm::active_services_by_pid();
+        assert!(!services.is_empty(), "expected at least one running Windows service");
+        // Dnscache or EventLog runs on standard Windows installations.
+        let any_known = services.values().flatten().any(|name| {
+            name.eq_ignore_ascii_case("Dnscache")
+                || name.eq_ignore_ascii_case("EventLog")
+                || name.eq_ignore_ascii_case("RpcSs")
+        });
+        assert!(any_known, "expected core Windows services in SCM enumeration");
     }
 
     #[cfg(windows)]

@@ -112,6 +112,109 @@ pub fn apply_compatible_rules(
     }
 }
 
+/// Legacy external DNS servers written by older bypass versions that are now
+/// retired/dead (such as `37.230.192.51` in #76).
+pub const RETIRED_NRPT_SERVERS: &[&str] = &[
+    "37.230.192.51",
+    "176.99.11.77",
+    "80.78.247.254",
+    "83.220.169.155",
+    "212.109.195.93",
+    "45.155.204.190",
+    "195.133.25.16",
+];
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OwnedNrptHealth {
+    pub rule_count: usize,
+    pub relay_rule_count: usize,
+    pub retired_rule_count: usize,
+    pub non_retired_rule_count: usize,
+    pub relay_ips: Vec<String>,
+}
+
+pub fn is_retired_nrpt_server(server: &str) -> bool {
+    let trimmed = server.trim();
+    RETIRED_NRPT_SERVERS.contains(&trimmed)
+}
+
+pub fn evaluate_owned_nrpt_health(rule_servers: &[Vec<String>]) -> OwnedNrptHealth {
+    let mut summary = OwnedNrptHealth::default();
+    for servers in rule_servers {
+        summary.rule_count += 1;
+        let mut has_relay = false;
+        let mut has_active_non_retired = false;
+        for raw in servers {
+            let server = raw.trim();
+            if server.is_empty() {
+                continue;
+            }
+            if crate::net::relay::is_relay_listen_ip(server) {
+                has_relay = true;
+                has_active_non_retired = true;
+                if !summary.relay_ips.iter().any(|ip| ip == server) {
+                    summary.relay_ips.push(server.to_string());
+                }
+            } else if !is_retired_nrpt_server(server) {
+                has_active_non_retired = true;
+            }
+        }
+        if has_relay {
+            summary.relay_rule_count += 1;
+        }
+        if has_active_non_retired {
+            summary.non_retired_rule_count += 1;
+        } else {
+            summary.retired_rule_count += 1;
+        }
+    }
+    summary
+}
+
+pub fn owned_nrpt_health() -> OwnedNrptHealth {
+    #[cfg(windows)]
+    {
+        let Ok((_, rules)) = registry::read_rules(registry::HKLM, registry::LOCAL_PATH) else {
+            return OwnedNrptHealth::default();
+        };
+        let owned: Vec<Vec<String>> = rules
+            .into_iter()
+            .filter(|rule| rule.owned())
+            .map(|rule| rule.nameservers)
+            .collect();
+        evaluate_owned_nrpt_health(&owned)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut owned = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/etc/resolver") {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                if let Ok(content) = std::fs::read_to_string(path) {
+                    if content.contains("# ANTIGRAVITY-BYPASS-RUSSIA") {
+                        let servers: Vec<String> = content
+                            .lines()
+                            .filter_map(|line| {
+                                line.strip_prefix("nameserver ")
+                                    .map(|s| s.trim().to_string())
+                            })
+                            .collect();
+                        owned.push(servers);
+                    }
+                }
+            }
+        }
+        evaluate_owned_nrpt_health(&owned)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        OwnedNrptHealth::default()
+    }
+}
+
 pub fn get_nrpt_status_info() -> (usize, Option<String>, bool) {
     #[cfg(windows)]
     {
@@ -126,7 +229,7 @@ pub fn get_nrpt_status_info() -> (usize, Option<String>, bool) {
         let is_relay = owned.iter().any(|rule| {
             rule.nameservers
                 .iter()
-                .any(|server| server == "127.0.0.53" || server == "127.0.0.1")
+                .any(|server| crate::net::relay::is_relay_listen_ip(server))
         });
         (owned.len(), servers, is_relay)
     }
@@ -153,7 +256,9 @@ pub fn get_nrpt_status_info() -> (usize, Option<String>, bool) {
                 }
             }
         }
-        let is_relay = matches!(servers.as_deref(), Some("127.0.0.1" | "127.0.0.53"));
+        let is_relay = servers
+            .as_deref()
+            .is_some_and(crate::net::relay::is_relay_listen_ip);
         (count, servers, is_relay)
     }
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -1054,6 +1159,30 @@ mod tests {
         assert_eq!(plan.skipped, vec!["one.test", ".two.test"]);
         assert_eq!(plan.rules, vec![("three.test".into(), "127.0.0.53".into())]);
         assert_eq!(inv.plan(&plan.requested_rules), plan);
+    }
+
+    #[test]
+    fn owned_nrpt_health_distinguishes_retired_legacy_servers_from_active_pool_relays() {
+        // #76 legacy v3.0.1 state: 37.230.192.51 and 83.220.169.155;45.155.204.190.
+        let legacy = evaluate_owned_nrpt_health(&[
+            vec!["37.230.192.51".into()],
+            vec!["83.220.169.155".into(), "45.155.204.190".into()],
+        ]);
+        assert_eq!(legacy.rule_count, 2);
+        assert_eq!(legacy.retired_rule_count, 2);
+        assert_eq!(legacy.non_retired_rule_count, 0);
+        assert_eq!(legacy.relay_rule_count, 0);
+
+        // Dynamic loopback pool IP 127.0.0.54 counts as a healthy relay rule.
+        let active = evaluate_owned_nrpt_health(&[
+            vec!["127.0.0.54".into()],
+            vec!["127.0.0.54".into(), "192.0.2.53".into()],
+        ]);
+        assert_eq!(active.rule_count, 2);
+        assert_eq!(active.retired_rule_count, 0);
+        assert_eq!(active.non_retired_rule_count, 2);
+        assert_eq!(active.relay_rule_count, 2);
+        assert_eq!(active.relay_ips, vec!["127.0.0.54"]);
     }
 
     #[cfg(windows)]

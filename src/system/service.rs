@@ -448,7 +448,7 @@ fn stop_worker() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn windows_task_xml(dst: &Path) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
@@ -510,6 +510,191 @@ fn windows_task_xml(dst: &Path) -> String {
 </Task>"#,
         xml_text(&dst.to_string_lossy()),
         FORWARDER_FLAG
+    )
+}
+
+fn should_refresh_registration(
+    reuse_registration: bool,
+    binary_up_to_date: bool,
+    registration_current: bool,
+) -> bool {
+    !reuse_registration || !binary_up_to_date || !registration_current
+}
+
+#[cfg(any(windows, test))]
+fn decode_task_xml_bytes(bytes: &[u8]) -> Option<String> {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16(&units).ok();
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16(&units).ok();
+    }
+    let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    if body.len() >= 4 && body.len().is_multiple_of(2) && body[1] == 0 && body[3] == 0 {
+        let units: Vec<u16> = body
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16(&units).ok();
+    }
+    String::from_utf8(body.to_vec()).ok()
+}
+
+#[cfg(any(windows, test))]
+fn windows_task_xml_is_current(existing_xml: Option<&str>, dst: &Path) -> bool {
+    let Some(xml) = existing_xml else {
+        return false;
+    };
+    let lower = xml.to_ascii_lowercase();
+    let expected_path = xml_text(&dst.to_string_lossy()).to_ascii_lowercase();
+    lower.contains(&expected_path)
+        && lower.contains(&format!("<arguments>{}</arguments>", FORWARDER_FLAG.to_ascii_lowercase()))
+        && lower.contains("<interval>pt5m</interval>")
+        && lower.contains("<priority>5</priority>")
+        && lower.contains("<restartonfailure>")
+        && lower.contains("<multipleinstancespolicy>ignorenew</multipleinstancespolicy>")
+}
+
+#[cfg(windows)]
+fn query_windows_task_xml_raw() -> Option<Vec<u8>> {
+    let out = crate::system::command::output("schtasks", ["/Query", "/TN", TASK_NAME, "/XML"]).ok()?;
+    (out.status.success() && !out.stdout.is_empty()).then_some(out.stdout)
+}
+
+#[cfg(windows)]
+fn encode_utf16le_bom(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + text.len() * 2);
+    out.extend_from_slice(&[0xFF, 0xFE]);
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out
+}
+
+#[cfg(windows)]
+fn import_windows_task_xml_bytes(dir: &Path, raw_bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let mut temp = tempfile::Builder::new()
+        .prefix("task-")
+        .suffix(".xml")
+        .tempfile_in(dir)
+        .map_err(|e| format!("Не удалось создать XML задачи: {e}"))?;
+    temp.write_all(raw_bytes).map_err(|e| e.to_string())?;
+    temp.as_file().sync_all().map_err(|e| e.to_string())?;
+    let temp_path = temp.into_temp_path();
+
+    // /Create /F updates an existing task; keep it registered if validation fails.
+    let out = crate::system::command::output(
+        "schtasks",
+        [
+            "/Create",
+            "/TN",
+            TASK_NAME,
+            "/XML",
+            &temp_path.to_string_lossy(),
+            "/F",
+        ],
+    )
+    .map_err(|e| format!("Не удалось запустить schtasks /Create: {e}"))?;
+    drop(temp_path);
+
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("schtasks /Create завершился ошибкой: {err}"));
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_launchd_plist(dst: &Path, dir: &Path) -> String {
+    let stderr_log = dir.join("stderr.log");
+    let stdout_log = dir.join("stdout.log");
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{}</string>
+        <string>{}</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+        <key>Crashed</key>
+        <true/>
+    </dict>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>Nice</key>
+    <integer>10</integer>
+    <key>LowPriorityIO</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>30</integer>
+    <key>StandardErrorPath</key>
+    <string>{}</string>
+    <key>StandardOutPath</key>
+    <string>{}</string>
+</dict>
+</plist>"#,
+        LAUNCHD_LABEL,
+        xml_text(&dst.to_string_lossy()),
+        FORWARDER_FLAG,
+        xml_text(&stderr_log.to_string_lossy()),
+        xml_text(&stdout_log.to_string_lossy())
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn write_macos_plist(content: &[u8]) -> Result<(), String> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
+    crate::system::fs_utils::robust_write_file(Path::new(LAUNCHD_PLIST), content)
+        .map_err(|e| format!("Не удалось записать plist демона: {e}"))?;
+    fs::set_permissions(LAUNCHD_PLIST, fs::Permissions::from_mode(0o644))
+        .map_err(|e| e.to_string())?;
+    let file = File::open(LAUNCHD_PLIST).map_err(|e| e.to_string())?;
+    if unsafe { libc::fchown(file.as_raw_fd(), 0, 0) } != 0 {
+        return Err(format!(
+            "Владелец plist: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn linux_systemd_unit(dst: &Path) -> String {
+    format!(
+        "[Unit]\n\
+        Description=Antigravity Bypass Russia DNS Forwarder\n\
+        After=network.target\n\n\
+        [Service]\n\
+        Type=simple\n\
+        ExecStart={} {}\n\
+        ExecStartPost={} --linux-dns-apply\n\
+        Restart=on-failure\n\
+        RestartSec=5\n\n\
+        [Install]\n\
+        WantedBy=multi-user.target\n",
+        dst.display(),
+        FORWARDER_FLAG,
+        dst.display()
     )
 }
 
@@ -650,12 +835,20 @@ mod binary_update_tests {
     }
 }
 
-/// Preserve an installed relay across a failed replacement. Reusing the
-/// existing registration also preserves its settings and startup policy.
+/// Preserve an installed relay across a failed replacement, including its
+/// service registration definition (Windows Task XML / macOS plist / systemd unit).
 pub struct RelayBackup {
     pub registered: bool,
     running: bool,
     binary: Option<Vec<u8>>,
+    #[cfg(windows)]
+    task_xml: Option<Vec<u8>>,
+    #[cfg(target_os = "macos")]
+    plist: Option<Vec<u8>>,
+    #[cfg(target_os = "macos")]
+    source_record: Option<Vec<u8>>,
+    #[cfg(all(unix, not(target_os = "macos")))]
+    unit: Option<Vec<u8>>,
 }
 
 impl RelayBackup {
@@ -667,14 +860,41 @@ impl RelayBackup {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound && !running => None,
             Err(error) => return Err(format!("Не удалось сохранить бинарник DNS-службы: {error}")),
         };
+        #[cfg(windows)]
+        let task_xml = if registered {
+            query_windows_task_xml_raw()
+        } else {
+            None
+        };
         #[cfg(target_os = "macos")]
-        if registered && !Path::new(LAUNCHD_PLIST).is_file() {
-            return Err("Не найден plist работающей DNS-службы".into());
-        }
+        let plist = if registered {
+            match fs::read(LAUNCHD_PLIST) {
+                Ok(bytes) => Some(bytes),
+                Err(_) => return Err("Не найден plist работающей DNS-службы".into()),
+            }
+        } else {
+            None
+        };
+        #[cfg(target_os = "macos")]
+        let source_record = fs::read(source_record_path(&installed_exe())).ok();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let unit = if registered {
+            fs::read(SYSTEMD_SERVICE).ok()
+        } else {
+            None
+        };
         Ok(Self {
             registered,
             running,
             binary,
+            #[cfg(windows)]
+            task_xml,
+            #[cfg(target_os = "macos")]
+            plist,
+            #[cfg(target_os = "macos")]
+            source_record,
+            #[cfg(all(unix, not(target_os = "macos")))]
+            unit,
         })
     }
 
@@ -692,6 +912,39 @@ impl RelayBackup {
 
     pub fn restore(self) -> Result<(), String> {
         restore_relay_binary(&installed_exe(), self.binary.as_deref())?;
+        #[cfg(windows)]
+        if self.registered {
+            if let Some(xml) = self.task_xml.as_deref() {
+                let dir = install_dir();
+                let _ = fs::create_dir_all(&dir);
+                let _ = import_windows_task_xml_bytes(&dir, xml);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let record_path = source_record_path(&installed_exe());
+            match self.source_record.as_deref() {
+                Some(bytes) => {
+                    let _ = crate::system::fs_utils::robust_write_file(&record_path, bytes);
+                }
+                None => {
+                    let _ = fs::remove_file(&record_path);
+                }
+            }
+            if self.registered {
+                if let Some(plist) = self.plist.as_deref() {
+                    write_macos_plist(plist)?;
+                }
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if self.registered && linux_has_systemd() {
+            if let Some(unit) = self.unit.as_deref() {
+                crate::system::fs_utils::robust_write_file(Path::new(SYSTEMD_SERVICE), unit)
+                    .map_err(|e| e.to_string())?;
+                linux_systemctl(&["daemon-reload"])?;
+            }
+        }
         if self.running {
             #[cfg(target_os = "macos")]
             load_mac_job()?;
@@ -748,6 +1001,49 @@ fn relay_binary_backup_can_restore_or_remove_the_replacement() {
     restore_relay_binary(&installed, None).unwrap();
     restore_relay_binary(&installed, None).unwrap();
     assert!(!installed.exists());
+}
+
+#[test]
+fn registration_refresh_triggers_on_binary_change_or_stale_definition() {
+    // Fresh install always writes registration.
+    assert!(should_refresh_registration(false, false, false));
+    assert!(should_refresh_registration(false, true, true));
+    // Binary changed during upgrade (#76): MUST refresh even when reuse_registration is true.
+    assert!(should_refresh_registration(true, false, true));
+    // Same binary, stale Task XML / plist / systemd unit: MUST refresh.
+    assert!(should_refresh_registration(true, true, false));
+    // Same binary AND current registration: safe to skip rewrite and just restart.
+    assert!(!should_refresh_registration(true, true, true));
+
+    let dst = Path::new(r"C:\ProgramData\AntigravityBypassRussia\ag_dns.exe");
+    let current = windows_task_xml(dst);
+    assert!(windows_task_xml_is_current(Some(&current), dst));
+    assert!(!windows_task_xml_is_current(None, dst));
+    // Stale legacy task XML without PT5M watchdog / Priority 5 / RestartOnFailure.
+    let stale = r#"<Task><Actions><Exec><Command>"C:\ProgramData\AntigravityBypassRussia\ag_dns.exe"</Command><Arguments>--dns-forwarder</Arguments></Exec></Actions></Task>"#;
+    assert!(!windows_task_xml_is_current(Some(stale), dst));
+    // Task XML pointing to an old binary path must be refreshed.
+    let old_path_xml = windows_task_xml(Path::new(r"C:\OldDir\ag_dns.exe"));
+    assert!(!windows_task_xml_is_current(Some(&old_path_xml), dst));
+
+    // UTF-16LE BOM and UTF-8 XML decoding.
+    let mut utf16 = vec![0xFFu8, 0xFE];
+    for u in current.encode_utf16() {
+        utf16.extend_from_slice(&u.to_le_bytes());
+    }
+    assert_eq!(decode_task_xml_bytes(&utf16).as_deref(), Some(current.as_str()));
+    assert_eq!(decode_task_xml_bytes(current.as_bytes()).as_deref(), Some(current.as_str()));
+
+    let plist = macos_launchd_plist(
+        Path::new("/Library/Application Support/AntigravityBypassRussia/ag_dns"),
+        Path::new("/Library/Application Support/AntigravityBypassRussia"),
+    );
+    assert!(plist.contains(LAUNCHD_LABEL));
+    assert!(plist.contains(FORWARDER_FLAG));
+
+    let unit = linux_systemd_unit(Path::new("/var/lib/antigravity_bypass_russia/ag_dns"));
+    assert!(unit.contains("ExecStart=/var/lib/antigravity_bypass_russia/ag_dns --dns-forwarder"));
+    assert!(unit.contains("--linux-dns-apply"));
 }
 
 /// While setup stops, replaces and restarts the service, the task's
@@ -874,45 +1170,22 @@ pub fn enable(reuse_registration: bool, replacement_attempted: &mut bool) -> Res
     {
         // A worker is a separate process: updating iface.conf/network-user.json
         // cannot invalidate its in-memory caches. Restart on every successful
-        // setup, including when the executable bytes have not changed.
+        // setup, and refresh the Task Scheduler XML whenever the binary changed
+        // or the registered task definition is stale (#76).
         stop_windows_worker()?;
-        if reuse_registration {
+        let reg_current = reuse_registration
+            && up_to_date
+            && query_windows_task_xml_raw()
+                .and_then(|bytes| decode_task_xml_bytes(&bytes))
+                .is_some_and(|xml| windows_task_xml_is_current(Some(&xml), &dst));
+        if !should_refresh_registration(reuse_registration, up_to_date, reg_current) {
             // The service started now must not see the marker and exit.
             drop(maintenance);
             return start();
         }
         let task_xml = windows_task_xml(&dst);
-
-        let xml_path = dir.join("task.xml");
-        let mut file =
-            File::create(&xml_path).map_err(|e| format!("Не удалось создать XML задачи: {}", e))?;
-        use std::io::Write;
-        file.write_all(&[0xFF, 0xFE]).map_err(|e| e.to_string())?;
-        for unit in task_xml.encode_utf16() {
-            file.write_all(&unit.to_le_bytes())
-                .map_err(|e| e.to_string())?;
-        }
-        drop(file);
-
-        // /Create /F updates an existing task; keep it registered if validation fails.
-        let out = crate::system::command::output(
-            "schtasks",
-            [
-                "/Create",
-                "/TN",
-                TASK_NAME,
-                "/XML",
-                &xml_path.to_string_lossy(),
-                "/F",
-            ],
-        )
-        .map_err(|e| format!("Не удалось запустить schtasks /Create: {}", e))?;
-
-        let _ = fs::remove_file(&xml_path);
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Err(format!("schtasks /Create завершился ошибкой: {}", err));
-        }
+        let encoded = encode_utf16le_bom(&task_xml);
+        import_windows_task_xml_bytes(&dir, &encoded)?;
 
         drop(maintenance);
         let started = crate::system::command::output("schtasks", ["/Run", "/TN", TASK_NAME])
@@ -930,96 +1203,27 @@ pub fn enable(reuse_registration: bool, replacement_attempted: &mut bool) -> Res
     #[cfg(target_os = "macos")]
     {
         unload_mac_job()?;
-        if reuse_registration {
+        let plist_content = macos_launchd_plist(&dst, &dir);
+        let reg_current = reuse_registration
+            && up_to_date
+            && fs::read_to_string(LAUNCHD_PLIST).ok().as_deref() == Some(plist_content.as_str());
+        if !should_refresh_registration(reuse_registration, up_to_date, reg_current) {
             return load_mac_job();
         }
-        let plist_path = LAUNCHD_PLIST;
-        let stderr_log = dir.join("stderr.log");
-        let stdout_log = dir.join("stdout.log");
-        let plist_content = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>{}</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>{}</string>
-        <string>{}</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <dict>
-        <key>SuccessfulExit</key>
-        <false/>
-        <key>Crashed</key>
-        <true/>
-    </dict>
-    <key>ProcessType</key>
-    <string>Background</string>
-    <key>Nice</key>
-    <integer>10</integer>
-    <key>LowPriorityIO</key>
-    <true/>
-    <key>ThrottleInterval</key>
-    <integer>30</integer>
-    <key>StandardErrorPath</key>
-    <string>{}</string>
-    <key>StandardOutPath</key>
-    <string>{}</string>
-</dict>
-</plist>"#,
-            LAUNCHD_LABEL,
-            xml_text(&dst.to_string_lossy()),
-            FORWARDER_FLAG,
-            xml_text(&stderr_log.to_string_lossy()),
-            xml_text(&stdout_log.to_string_lossy())
-        );
-
-        crate::system::fs_utils::robust_write_file(Path::new(plist_path), plist_content.as_bytes())
-            .map_err(|e| format!("Не удалось записать plist демона: {}", e))?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(plist_path, fs::Permissions::from_mode(0o644))
-                .map_err(|e| e.to_string())?;
-            use std::os::fd::AsRawFd;
-            let file = File::open(plist_path).map_err(|e| e.to_string())?;
-            if unsafe { libc::fchown(file.as_raw_fd(), 0, 0) } != 0 {
-                return Err(format!(
-                    "Владелец plist: {}",
-                    std::io::Error::last_os_error()
-                ));
-            }
-        }
-
+        write_macos_plist(plist_content.as_bytes())?;
         load_mac_job()?;
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let unit_content = format!(
-            "[Unit]\n\
-            Description=Antigravity Bypass Russia DNS Forwarder\n\
-            After=network.target\n\n\
-            [Service]\n\
-            Type=simple\n\
-            ExecStart={} {}\n\
-            ExecStartPost={} --linux-dns-apply\n\
-            Restart=on-failure\n\
-            RestartSec=5\n\n\
-            [Install]\n\
-            WantedBy=multi-user.target\n",
-            dst.display(),
-            FORWARDER_FLAG,
-            dst.display()
-        );
+        let unit_content = linux_systemd_unit(&dst);
 
         if linux_has_systemd() {
-            if reuse_registration {
+            let reg_current = reuse_registration
+                && up_to_date
+                && fs::read_to_string(SYSTEMD_SERVICE).ok().as_deref()
+                    == Some(unit_content.as_str());
+            if !should_refresh_registration(reuse_registration, up_to_date, reg_current) {
                 return linux_systemctl(&["restart", SYSTEMD_LABEL]);
             }
             crate::system::fs_utils::robust_write_file(

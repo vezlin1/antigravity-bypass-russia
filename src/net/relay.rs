@@ -18,6 +18,33 @@ pub const LISTEN_IP: &str = "127.0.0.1";
 pub const LISTEN_IP: &str = "127.0.0.55";
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub const LISTEN_IP: &str = "127.0.0.53";
+
+/// Full loopback pool used to avoid single-IP port 53 conflicts (#92, #98).
+pub const LOOPBACK_POOL_RANGE: &[&str] = &[
+    "127.0.0.53",
+    "127.0.0.54",
+    "127.0.0.55",
+    "127.0.0.56",
+    "127.0.0.57",
+    "127.0.0.58",
+    "127.0.0.59",
+];
+
+#[cfg(target_os = "macos")]
+pub const LISTEN_POOL: &[&str] = &["127.0.0.1"];
+#[cfg(target_os = "linux")]
+pub const LISTEN_POOL: &[&str] = &[
+    "127.0.0.55",
+    "127.0.0.56",
+    "127.0.0.57",
+    "127.0.0.58",
+    "127.0.0.59",
+    "127.0.0.54",
+    "127.0.0.53",
+];
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub const LISTEN_POOL: &[&str] = LOOPBACK_POOL_RANGE;
+
 pub const LISTEN_PORT: u16 = 53;
 pub const HEALTH_PORT: u16 = 15353;
 pub const HEALTH_NAME: &str = "antigravity-relay-health.invalid";
@@ -161,6 +188,7 @@ impl WorkerPool {
 
 static UPSTREAM_CACHE: std::sync::RwLock<Option<Vec<Ipv4Addr>>> = std::sync::RwLock::new(None);
 static IF_INDEX_CACHE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static LISTEN_IP_CACHE: std::sync::RwLock<Option<Ipv4Addr>> = std::sync::RwLock::new(None);
 
 #[cfg(any(windows, test))]
 #[derive(Default)]
@@ -494,6 +522,116 @@ pub(super) fn mode_conf_path() -> PathBuf {
     log_dir().join("mode.conf")
 }
 
+pub fn listen_conf_path() -> PathBuf {
+    log_dir().join("listen.conf")
+}
+
+/// Whether `ip` is a valid loopback address managed by our local DNS relay
+/// (default `LISTEN_IP`, `127.0.0.1`, or any entry in `127.0.0.53..=127.0.0.59`).
+pub fn is_relay_listen_ip(ip: &str) -> bool {
+    let ip = ip.trim();
+    ip == LISTEN_IP || ip == "127.0.0.1" || LOOPBACK_POOL_RANGE.contains(&ip)
+}
+
+pub fn listen_pool_ipv4() -> Vec<Ipv4Addr> {
+    LISTEN_POOL
+        .iter()
+        .filter_map(|ip| ip.parse::<Ipv4Addr>().ok())
+        .collect()
+}
+
+fn parse_allowed_listen_ip(raw: &str) -> Option<Ipv4Addr> {
+    let trimmed = raw.trim();
+    let parsed: Ipv4Addr = trimmed.parse().ok()?;
+    let canonical = parsed.to_string();
+    (canonical == LISTEN_IP || LISTEN_POOL.contains(&canonical.as_str())).then_some(parsed)
+}
+
+fn read_listen_ip_from(path: &std::path::Path) -> Option<Ipv4Addr> {
+    let content = fs::read_to_string(path).ok()?;
+    parse_allowed_listen_ip(&content)
+}
+
+/// Active loopback IPv4 address for the local DNS relay, persisted in `listen.conf`.
+/// Defaults to `LISTEN_IP` when `listen.conf` is absent or invalid.
+pub fn listen_ipv4() -> Ipv4Addr {
+    if let Ok(lock) = LISTEN_IP_CACHE.read() {
+        if let Some(ip) = *lock {
+            return ip;
+        }
+    }
+    let ip = read_listen_ip_from(&listen_conf_path())
+        .unwrap_or_else(|| LISTEN_IP.parse::<Ipv4Addr>().unwrap());
+    if let Ok(mut lock) = LISTEN_IP_CACHE.write() {
+        *lock = Some(ip);
+    }
+    ip
+}
+
+/// Active loopback IP string for the local DNS relay (backwards-compatible helper).
+pub fn listen_ip() -> String {
+    listen_ipv4().to_string()
+}
+
+pub fn save_listen_ip(ip: Ipv4Addr) -> Result<(), String> {
+    let canonical = ip.to_string();
+    if parse_allowed_listen_ip(&canonical).is_none() {
+        return Err(format!("Недопустимый loopback-адрес релея: {canonical}"));
+    }
+    crate::system::fs_utils::robust_write_file(
+        &listen_conf_path(),
+        format!("{canonical}\n").as_bytes(),
+    )?;
+    if let Ok(mut lock) = LISTEN_IP_CACHE.write() {
+        *lock = Some(ip);
+    }
+    Ok(())
+}
+
+pub fn clear_listen_ip_config() -> Result<(), String> {
+    match fs::remove_file(listen_conf_path()) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("Не удалось сбросить listen.conf: {error}")),
+    }
+    if let Ok(mut lock) = LISTEN_IP_CACHE.write() {
+        *lock = None;
+    }
+    Ok(())
+}
+
+/// Checks whether both the primary DNS port and health port can be bound on `ip`.
+pub fn can_bind_listen_ip(ip: Ipv4Addr) -> bool {
+    let Ok(dns) = UdpSocket::bind((ip, LISTEN_PORT)) else {
+        return false;
+    };
+    let Ok(health) = UdpSocket::bind((ip, HEALTH_PORT)) else {
+        return false;
+    };
+    #[cfg(target_os = "linux")]
+    let tcp_ok = std::net::TcpListener::bind((ip, LISTEN_PORT)).is_ok();
+    #[cfg(not(target_os = "linux"))]
+    let tcp_ok = true;
+    drop(health);
+    drop(dns);
+    tcp_ok
+}
+
+/// Picks the active relay IP from `candidates`: keeps `preferred_own` if our own
+/// relay is already running there, otherwise returns the first candidate that can bind.
+pub fn select_listen_ip_from(
+    candidates: &[Ipv4Addr],
+    preferred_own: Option<Ipv4Addr>,
+    can_bind: impl Fn(Ipv4Addr) -> bool,
+) -> Option<Ipv4Addr> {
+    if let Some(ip) = preferred_own {
+        if candidates.contains(&ip) {
+            return Some(ip);
+        }
+    }
+    candidates.iter().copied().find(|&ip| can_bind(ip))
+}
+
 pub fn save_upstream_config(servers: &[String]) -> Result<(), String> {
     crate::system::fs_utils::robust_write_file(
         &upstream_conf_path(),
@@ -512,6 +650,9 @@ fn clear_upstream_cache() {
 pub(super) fn clear_settings_cache() {
     IF_INDEX_CACHE.store(0, std::sync::atomic::Ordering::SeqCst);
     clear_upstream_cache();
+    if let Ok(mut lock) = LISTEN_IP_CACHE.write() {
+        *lock = None;
+    }
     super::resolver_pool::forget_shared();
 }
 
@@ -656,7 +797,8 @@ pub fn run() -> Result<(), String> {
     let policy = load_route_policy()?;
     #[cfg(windows)]
     start_network_refresh(policy);
-    let addr = format!("{}:{}", LISTEN_IP, LISTEN_PORT);
+    let listen_ip = listen_ipv4();
+    let addr = format!("{}:{}", listen_ip, LISTEN_PORT);
     let socket =
         UdpSocket::bind(&addr).map_err(|e| format!("Не удалось занять {}: {}", addr, e))?;
     #[cfg(target_os = "linux")]
@@ -664,11 +806,13 @@ pub fn run() -> Result<(), String> {
     let _ = crate::net::socket::set_socket_buffers(&socket, 512 * 1024);
     log_line(&format!("start {}", addr));
     // Local readiness responds only when requested; it does not probe the Internet.
-    let health = UdpSocket::bind((LISTEN_IP, HEALTH_PORT)).map_err(|e| e.to_string())?;
+    let health = UdpSocket::bind((listen_ip, HEALTH_PORT)).map_err(|e| e.to_string())?;
     thread::spawn(move || {
         let mut bytes = [0u8; 512];
         while let Ok((n, peer)) = health.recv_from(&mut bytes) {
-            if question_name(&bytes[..n]).as_deref() == Some(HEALTH_NAME) {
+            if question_name(&bytes[..n])
+                .is_some_and(|name| name.eq_ignore_ascii_case(HEALTH_NAME))
+            {
                 if let Some(reply) =
                     crate::net::client::address_response(&bytes[..n], &[Ipv4Addr::LOCALHOST])
                 {
@@ -774,6 +918,15 @@ fn answered_locally(qtype: Option<u16>) -> bool {
 }
 
 fn relay(query: &[u8], policy: RoutePolicy) -> Option<Vec<u8>> {
+    // Answer HEALTH_NAME on the primary DNS port 53 as well as HEALTH_PORT so setup
+    // and diagnostics can distinguish WFP/firewall blocking ag_dns:53 from DoH failures (#76).
+    if question_name(query).is_some_and(|name| name.eq_ignore_ascii_case(HEALTH_NAME)) {
+        return if question_type(query) == Some(1) {
+            crate::net::client::address_response(query, &[Ipv4Addr::LOCALHOST])
+        } else {
+            Some(nodata_response(query))
+        };
+    }
     #[cfg(target_os = "linux")]
     if !super::linux_dns::is_target(&question_name(query)?) {
         return Some(
@@ -852,8 +1005,8 @@ fn start_tcp_listener(addr: &str) -> Result<(), String> {
 }
 
 pub fn log_event(msg: &str) {
+    let _ = super::config::ensure_directory();
     let dir = super::config::directory();
-    let _ = fs::create_dir_all(&dir);
     let path = dir.join("network-events.log");
     if fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024) {
         let _ = fs::rename(&path, dir.join("network-events.previous.log"));
@@ -1134,5 +1287,81 @@ mod tests {
         }
         assert!(!answered_locally(Some(1)));
         assert!(!answered_locally(None));
+    }
+
+    #[test]
+    fn health_name_is_answered_locally_on_primary_dns_port() {
+        let query = crate::net::client::build_query(HEALTH_NAME, 0x7653);
+        let reply = relay(&query, RoutePolicy::Physical).unwrap();
+        assert!(crate::net::client::response_matches(&query, &reply));
+        assert!(crate::net::client::is_successful_response(&reply));
+        assert_eq!(
+            crate::net::client::answer_addrs(&reply),
+            vec![std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)]
+        );
+
+        let mixed = crate::net::client::build_query("Antigravity-Relay-Health.INVALID", 0x7654);
+        let reply = relay(&mixed, RoutePolicy::Physical).unwrap();
+        assert_eq!(
+            crate::net::client::answer_addrs(&reply),
+            vec![std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)]
+        );
+
+        let mut aaaa = crate::net::client::build_query(HEALTH_NAME, 0x7655);
+        let at = aaaa.len() - 4;
+        aaaa[at..at + 2].copy_from_slice(&28u16.to_be_bytes());
+        let reply = relay(&aaaa, RoutePolicy::Physical).unwrap();
+        assert!(crate::net::client::is_successful_response(&reply));
+        assert!(crate::net::client::answer_addrs(&reply).is_empty());
+    }
+
+    #[test]
+    fn dynamic_loopback_pool_validates_config_and_selects_next_free_ip() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("listen.conf");
+        assert_eq!(read_listen_ip_from(&conf), None);
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            fs::write(&conf, "127.0.0.54\n").unwrap();
+            assert_eq!(
+                read_listen_ip_from(&conf),
+                Some(Ipv4Addr::new(127, 0, 0, 54))
+            );
+            fs::write(&conf, "127.0.0.59\n").unwrap();
+            assert_eq!(
+                read_listen_ip_from(&conf),
+                Some(Ipv4Addr::new(127, 0, 0, 59))
+            );
+        }
+        // Disallowed/external IPs must never be accepted from listen.conf.
+        for bad in ["8.8.8.8", "127.0.0.60", "127.65.71.1", "0.0.0.0", "not-an-ip"] {
+            fs::write(&conf, bad).unwrap();
+            assert_eq!(read_listen_ip_from(&conf), None, "unexpectedly accepted {bad}");
+        }
+
+        let pool = [
+            Ipv4Addr::new(127, 0, 0, 53),
+            Ipv4Addr::new(127, 0, 0, 54),
+            Ipv4Addr::new(127, 0, 0, 55),
+        ];
+        // When default 127.0.0.53 is occupied by a foreign specific-IP binder, pick 127.0.0.54.
+        assert_eq!(
+            select_listen_ip_from(&pool, None, |ip| ip != Ipv4Addr::new(127, 0, 0, 53)),
+            Some(Ipv4Addr::new(127, 0, 0, 54))
+        );
+        // When our own service is already running on 127.0.0.53, keep it without hopping.
+        assert_eq!(
+            select_listen_ip_from(&pool, Some(Ipv4Addr::new(127, 0, 0, 53)), |_| false),
+            Some(Ipv4Addr::new(127, 0, 0, 53))
+        );
+        // When all pool IPs are blocked (e.g. wildcard 0.0.0.0:53), return None.
+        assert_eq!(select_listen_ip_from(&pool, None, |_| false), None);
+
+        assert!(is_relay_listen_ip("127.0.0.53"));
+        assert!(is_relay_listen_ip("127.0.0.59"));
+        assert!(is_relay_listen_ip("127.0.0.1"));
+        assert!(!is_relay_listen_ip("127.65.71.1"));
+        assert!(!is_relay_listen_ip("37.230.192.51"));
     }
 }
