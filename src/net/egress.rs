@@ -3,14 +3,144 @@ pub struct Egress {
     #[allow(dead_code)]
     pub gateway: Option<String>,
     pub vpn_active: bool,
+    #[allow(dead_code)]
+    pub fake_ip_active: bool,
 }
 
-#[cfg(windows)]
+/// Returns true if `ip` is inside `198.18.0.0/15` (RFC 2544 benchmark range used
+/// by Clash / Mihomo / sing-box / Nekoray Fake-IP TUN proxies, #46/#69/#75).
+pub fn is_fake_ip_v4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 198 && (b & 0xFE) == 18
+}
+
+/// Returns true if `ip` is an IPv4 Fake-IP in `198.18.0.0/15`.
+#[allow(dead_code)]
+pub fn is_fake_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_fake_ip_v4(v4),
+        std::net::IpAddr::V6(_) => false,
+    }
+}
+
+/// Returns true if any parsed address falls inside the Fake-IP `198.18.0.0/15` range.
+#[allow(dead_code)]
+pub fn has_fake_ip_addr(addrs: &[std::net::IpAddr]) -> bool {
+    addrs.iter().copied().any(is_fake_ip)
+}
+
+/// Returns true if any IP string (e.g. from `ConnReport.resolved`) is in `198.18.0.0/15`.
+#[allow(dead_code)]
+pub fn has_fake_ip_str(addrs: &[String]) -> bool {
+    addrs
+        .iter()
+        .filter_map(|raw| raw.trim().parse::<std::net::IpAddr>().ok())
+        .any(is_fake_ip)
+}
+
+/// Convenience helper reporting whether local routing/DNS indicates an active
+/// Fake-IP TUN proxy (`198.18.0.0/15`).
+#[allow(dead_code)]
+pub fn detect_fake_ip_active() -> bool {
+    detect().is_some_and(|egress| egress.fake_ip_active)
+}
+
+fn gateway_is_fake_ip(gateway: Option<&str>) -> bool {
+    gateway
+        .and_then(|g| g.trim().parse::<std::net::Ipv4Addr>().ok())
+        .is_some_and(is_fake_ip_v4)
+}
+
+#[cfg(any(windows, test))]
+fn has_explicit_fake_ip_route(routes: &[(std::net::Ipv4Addr, u8)]) -> bool {
+    routes
+        .iter()
+        .any(|&(dest, prefix_len)| prefix_len >= 15 && is_fake_ip_v4(dest))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_fake_ip_route(route_output: &str) -> bool {
+    for line in route_output.lines() {
+        let trimmed = line.trim();
+        if let Some(dest) = trimmed.strip_prefix("destination:") {
+            let dest = dest.trim();
+            if dest.starts_with("198.18.")
+                || dest.starts_with("198.19.")
+                || dest == "198.18"
+                || dest == "198.19"
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn macos_has_fake_ip_route() -> bool {
+    crate::system::command::output("route", ["-n", "get", "198.18.0.1"])
+        .ok()
+        .filter(|out| out.status.success())
+        .is_some_and(|out| parse_macos_fake_ip_route(&String::from_utf8_lossy(&out.stdout)))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_resolv_conf_has_fake_ip(content: &str) -> bool {
+    for line in content.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        let mut fields = line.split_whitespace();
+        if fields.next() == Some("nameserver") {
+            if let Some(ip) = fields
+                .next()
+                .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok())
+            {
+                if is_fake_ip_v4(ip) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_fake_ip_route(route_output: &str) -> bool {
+    route_output
+        .lines()
+        .map(str::trim)
+        .any(|line| line.starts_with("198.18.") || line.starts_with("198.19."))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_has_fake_ip_signal(gateway: Option<&str>) -> bool {
+    if gateway_is_fake_ip(gateway) {
+        return true;
+    }
+    if std::fs::read_to_string("/etc/resolv.conf")
+        .ok()
+        .is_some_and(|text| parse_resolv_conf_has_fake_ip(&text))
+    {
+        return true;
+    }
+    crate::system::command::output("ip", ["route", "show", "198.18.0.0/15"])
+        .ok()
+        .filter(|out| out.status.success())
+        .is_some_and(|out| parse_linux_fake_ip_route(&String::from_utf8_lossy(&out.stdout)))
+}
+
+#[cfg(any(windows, test))]
 const VPN_KEYWORDS: &[&str] = &[
     "wireguard",
     "wintun",
     "sing-tun",
     "throne",
+    "clash",
+    "mihomo",
+    "meta",
+    "hiddify",
+    "amnezia",
+    "redshield",
+    "sota",
     "tap-windows",
     "tap-win",
     "openvpn",
@@ -21,6 +151,7 @@ const VPN_KEYWORDS: &[&str] = &[
     "cisco",
     "zerotier",
     "hamachi",
+    "radmin",
     "cloudflare",
     "warp",
     "nordlynx",
@@ -28,13 +159,45 @@ const VPN_KEYWORDS: &[&str] = &[
     "outline",
     "softether",
     "tun2socks",
-    "wintun",
 ];
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
+const LAN_OVERLAY_KEYWORDS: &[&str] = &[
+    "tailscale",
+    "zerotier",
+    "hyper-v",
+    "virtualbox",
+    "vmware",
+    "radmin",
+    "hamachi",
+];
+
+#[cfg(any(windows, test))]
 fn descr_is_vpn(descr: &str) -> bool {
     let d = descr.to_lowercase();
     VPN_KEYWORDS.iter().any(|k| d.contains(k))
+}
+
+#[cfg(any(windows, test))]
+fn is_vpn_meta(ty: u32, descr: &str) -> bool {
+    const IF_TYPE_PPP: u32 = 23;
+    const IF_TYPE_TUNNEL: u32 = 131;
+    const IF_TYPE_PROP_VIRTUAL: u32 = 53;
+    ty == IF_TYPE_PPP
+        || ty == IF_TYPE_TUNNEL
+        || ty == IF_TYPE_PROP_VIRTUAL
+        || descr_is_vpn(descr)
+}
+
+#[cfg(any(windows, test))]
+fn is_non_overlay_vpn_meta(ty: u32, descr: &str) -> bool {
+    if !is_vpn_meta(ty, descr) {
+        return false;
+    }
+    let lower = descr.to_ascii_lowercase();
+    !LAN_OVERLAY_KEYWORDS
+        .iter()
+        .any(|overlay| lower.contains(overlay))
 }
 
 #[cfg(target_os = "windows")]
@@ -92,6 +255,15 @@ const NON_PHYSICAL_DESCRIPTIONS: &[&str] = &[
     "wireguard",
     "tap",
     "wintun",
+    "sing-tun",
+    "throne",
+    "clash",
+    "mihomo",
+    "meta",
+    "hiddify",
+    "amnezia",
+    "redshield",
+    "sota",
     "openvpn",
     "tailscale",
     "cisco",
@@ -99,6 +271,7 @@ const NON_PHYSICAL_DESCRIPTIONS: &[&str] = &[
     "pangp",
     "zerotier",
     "hamachi",
+    "radmin",
     "cloudflare",
     "warp",
     "nordlynx",
@@ -223,17 +396,41 @@ fn physical_default_route() -> Option<(u32, String)> {
 }
 
 #[cfg(target_os = "windows")]
-fn is_vpn_iface(if_index: u32) -> bool {
-    const IF_TYPE_PPP: u32 = 23;
-    const IF_TYPE_TUNNEL: u32 = 131;
-    const IF_TYPE_PROP_VIRTUAL: u32 = 53;
-    match if_entry_meta(if_index) {
-        Some((ty, descr)) => {
-            ty == IF_TYPE_PPP
-                || ty == IF_TYPE_TUNNEL
-                || ty == IF_TYPE_PROP_VIRTUAL
-                || descr_is_vpn(&descr)
+fn windows_has_fake_ip_route() -> bool {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIpForwardTable2, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+
+    let mut routes = Vec::new();
+    unsafe {
+        let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+        if GetIpForwardTable2(AF_INET, &mut table) != 0 || table.is_null() {
+            return false;
         }
+        let rows = std::slice::from_raw_parts(
+            std::ptr::addr_of!((*table).Table).cast::<MIB_IPFORWARD_ROW2>(),
+            (*table).NumEntries as usize,
+        );
+        for row in rows {
+            let prefix = &row.DestinationPrefix;
+            if prefix.Prefix.si_family != AF_INET {
+                continue;
+            }
+            let dest = std::net::Ipv4Addr::from(
+                prefix.Prefix.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes(),
+            );
+            routes.push((dest, prefix.PrefixLength));
+        }
+        FreeMibTable(table.cast());
+    }
+    has_explicit_fake_ip_route(&routes)
+}
+
+#[cfg(target_os = "windows")]
+fn is_vpn_iface(if_index: u32) -> bool {
+    match if_entry_meta(if_index) {
+        Some((ty, descr)) => is_vpn_meta(ty, &descr),
         None => false,
     }
 }
@@ -251,13 +448,7 @@ pub(super) fn windows_ipv4_route(address: std::net::Ipv4Addr) -> Option<u32> {
 
 #[cfg(windows)]
 fn is_non_overlay_vpn_iface(index: u32) -> bool {
-    is_vpn_iface(index)
-        && if_entry_meta(index).is_some_and(|(_, descr)| {
-            let descr = descr.to_ascii_lowercase();
-            !["tailscale", "zerotier", "hyper-v", "virtualbox", "vmware"]
-                .iter()
-                .any(|overlay| descr.contains(overlay))
-        })
+    if_entry_meta(index).is_some_and(|(ty, descr)| is_non_overlay_vpn_meta(ty, &descr))
 }
 
 #[cfg(windows)]
@@ -326,6 +517,7 @@ fn resolve_linux_egress(
     route_gateway: Option<String>,
     route_is_vpn: bool,
     phys_gw: Option<(u32, String)>,
+    fake_ip_active: bool,
 ) -> Option<Egress> {
     if route_is_vpn {
         if let Some((phys, gw)) = phys_gw {
@@ -333,6 +525,7 @@ fn resolve_linux_egress(
                 if_index: phys,
                 gateway: Some(gw),
                 vpn_active: true,
+                fake_ip_active,
             });
         }
     }
@@ -342,12 +535,14 @@ fn resolve_linux_egress(
             if_index: route_if_index,
             gateway,
             vpn_active: route_is_vpn,
+            fake_ip_active,
         });
     }
     phys_gw.map(|(phys, gw)| Egress {
         if_index: phys,
         gateway: Some(gw),
         vpn_active: false,
+        fake_ip_active,
     })
 }
 
@@ -522,13 +717,16 @@ pub fn detect() -> Option<Egress> {
     #[cfg(target_os = "windows")]
     {
         let if_index = windows_ipv4_route([8, 8, 8, 8].into()).unwrap_or(0);
-        let default_vpn = if_index > 0 && is_vpn_iface(if_index);
+        let default_vpn = if_index > 0 && is_non_overlay_vpn_iface(if_index);
+        let fake_ip_route = windows_has_fake_ip_route();
 
         if let Some((phys, gw)) = detect_physical() {
+            let fake_ip_active = fake_ip_route || gateway_is_fake_ip(Some(&gw));
             return Some(Egress {
                 if_index: phys,
                 gateway: Some(gw),
                 vpn_active: default_vpn && phys != if_index,
+                fake_ip_active,
             });
         }
 
@@ -537,6 +735,7 @@ pub fn detect() -> Option<Egress> {
                 if_index,
                 gateway: None,
                 vpn_active: default_vpn,
+                fake_ip_active: fake_ip_route,
             });
         }
         None
@@ -568,6 +767,8 @@ pub fn detect() -> Option<Egress> {
         }
 
         let vpn = if_name.starts_with("utun") || if_name.starts_with("ppp");
+        let gw_opt = (!gateway.is_empty()).then_some(gateway);
+        let fake_ip_active = gateway_is_fake_ip(gw_opt.as_deref()) || macos_has_fake_ip_route();
         let idx = unsafe {
             let c_name = std::ffi::CString::new(if_name.as_str()).ok()?;
             libc::if_nametoindex(c_name.as_ptr())
@@ -576,12 +777,9 @@ pub fn detect() -> Option<Egress> {
         if idx > 0 {
             Some(Egress {
                 if_index: idx,
-                gateway: if gateway.is_empty() {
-                    None
-                } else {
-                    Some(gateway)
-                },
+                gateway: gw_opt,
                 vpn_active: vpn,
+                fake_ip_active,
             })
         } else {
             None
@@ -611,11 +809,13 @@ pub fn detect() -> Option<Egress> {
                         .map(|c_name| unsafe { libc::if_nametoindex(c_name.as_ptr()) })
                         .unwrap_or(0);
                     let gw = (!gateway.is_empty()).then_some(gateway);
-                    return resolve_linux_egress(idx, gw, vpn, phys_gw);
+                    let fake_ip = linux_has_fake_ip_signal(gw.as_deref());
+                    return resolve_linux_egress(idx, gw, vpn, phys_gw, fake_ip);
                 }
             }
         }
-        resolve_linux_egress(0, None, false, phys_gw)
+        let fake_ip = linux_has_fake_ip_signal(phys_gw.as_ref().map(|(_, g)| g.as_str()));
+        resolve_linux_egress(0, None, false, phys_gw, fake_ip)
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
@@ -739,23 +939,126 @@ mod tests {
     #[test]
     fn linux_egress_prefers_physical_route_when_tun_vpn_owns_default_route() {
         // Clash Meta / Throne TUN owns 8.8.8.8 while ens18 (index 2) has physical gateway.
-        let egress = resolve_linux_egress(9, None, true, Some((2, "192.168.1.1".into()))).unwrap();
+        let egress =
+            resolve_linux_egress(9, None, true, Some((2, "192.168.1.1".into())), true).unwrap();
         assert_eq!(egress.if_index, 2);
         assert_eq!(egress.gateway.as_deref(), Some("192.168.1.1"));
         assert!(egress.vpn_active);
+        assert!(egress.fake_ip_active);
 
         // TUN owns default route with no separate physical default route.
-        let tun_only = resolve_linux_egress(9, None, true, None).unwrap();
+        let tun_only = resolve_linux_egress(9, None, true, None, false).unwrap();
         assert_eq!(tun_only.if_index, 9);
         assert_eq!(tun_only.gateway, None);
         assert!(tun_only.vpn_active);
+        assert!(!tun_only.fake_ip_active);
 
         // Normal non-VPN interface (e.g. ens18 or dummy agtest0 in Linux runtime test).
-        let direct =
-            resolve_linux_egress(5, Some("10.0.0.1".into()), false, Some((5, "10.0.0.1".into())))
-                .unwrap();
+        let direct = resolve_linux_egress(
+            5,
+            Some("10.0.0.1".into()),
+            false,
+            Some((5, "10.0.0.1".into())),
+            false,
+        )
+        .unwrap();
         assert_eq!(direct.if_index, 5);
         assert_eq!(direct.gateway.as_deref(), Some("10.0.0.1"));
         assert!(!direct.vpn_active);
+        assert!(!direct.fake_ip_active);
+    }
+
+    #[test]
+    fn windows_vpn_keywords_are_deduplicated_and_exclude_radmin_hamachi_overlays() {
+        let mut unique = std::collections::HashSet::new();
+        for &kw in VPN_KEYWORDS {
+            assert!(unique.insert(kw), "duplicate VPN keyword: {kw}");
+        }
+
+        const IF_TYPE_ETHERNET: u32 = 6;
+        const IF_TYPE_PROP_VIRTUAL: u32 = 53;
+        for vpn_descr in [
+            "Clash Meta Tunnel",
+            "Mihomo Virtual Adapter",
+            "Meta TUN",
+            "Hiddify Tunnel",
+            "AmneziaWG Tunnel",
+            "RedShield VPN Adapter",
+            "Sota VPN",
+            "Wintun Userspace Tunnel",
+        ] {
+            assert!(
+                is_non_overlay_vpn_meta(IF_TYPE_ETHERNET, vpn_descr),
+                "expected VPN detection for {vpn_descr}"
+            );
+        }
+
+        // LAN overlay adapters (Radmin 26.0.0.1, Hamachi 25.0.0.1, Tailscale, ZeroTier)
+        // must NOT be treated as internet VPNs (#55, #57, #85).
+        for overlay in [
+            "Radmin VPN",
+            "Famatech Radmin VPN Ethernet Adapter",
+            "LogMeIn Hamachi Virtual Ethernet Adapter",
+            "Tailscale Tunnel",
+            "ZeroTier One Virtual Port",
+            "Hyper-V Virtual Ethernet Adapter",
+        ] {
+            assert!(
+                !is_non_overlay_vpn_meta(IF_TYPE_PROP_VIRTUAL, overlay),
+                "LAN overlay must be excluded: {overlay}"
+            );
+            assert!(
+                !is_non_overlay_vpn_meta(IF_TYPE_ETHERNET, overlay),
+                "LAN overlay must be excluded: {overlay}"
+            );
+        }
+    }
+
+    #[test]
+    fn fake_ip_198_18_0_0_slash_15_detection_covers_exact_rfc2544_range() {
+        use std::net::{IpAddr, Ipv4Addr};
+        for fake in [
+            Ipv4Addr::new(198, 18, 0, 1),
+            Ipv4Addr::new(198, 18, 0, 2),
+            Ipv4Addr::new(198, 18, 255, 255),
+            Ipv4Addr::new(198, 19, 0, 0),
+            Ipv4Addr::new(198, 19, 123, 45),
+            Ipv4Addr::new(198, 19, 255, 255),
+        ] {
+            assert!(is_fake_ip_v4(fake), "{fake}");
+            assert!(is_fake_ip(IpAddr::V4(fake)), "{fake}");
+        }
+        for normal in [
+            Ipv4Addr::new(198, 17, 255, 255),
+            Ipv4Addr::new(198, 20, 0, 0),
+            Ipv4Addr::new(198, 51, 100, 1),
+            Ipv4Addr::new(45, 131, 64, 204),
+            Ipv4Addr::new(127, 0, 0, 53),
+        ] {
+            assert!(!is_fake_ip_v4(normal), "{normal}");
+        }
+        assert!(has_fake_ip_str(&[
+            "45.131.64.204".into(),
+            "198.18.0.42".into()
+        ]));
+        assert!(!has_fake_ip_str(&["45.131.64.204".into(), "::1".into()]));
+        assert!(has_explicit_fake_ip_route(&[
+            (Ipv4Addr::new(0, 0, 0, 0), 0),
+            (Ipv4Addr::new(198, 18, 0, 0), 15),
+        ]));
+        assert!(!has_explicit_fake_ip_route(&[
+            (Ipv4Addr::new(0, 0, 0, 0), 0),
+            (Ipv4Addr::new(192, 168, 1, 0), 24),
+        ]));
+        assert!(parse_macos_fake_ip_route(
+            "   route to: 198.18.0.1\ndestination: 198.18.0.0\n  interface: utun8\n"
+        ));
+        assert!(!parse_macos_fake_ip_route(
+            "   route to: 198.18.0.1\ndestination: default\n  interface: en0\n"
+        ));
+        assert!(parse_resolv_conf_has_fake_ip("# Clash\nnameserver 198.18.0.2\n"));
+        assert!(!parse_resolv_conf_has_fake_ip("nameserver 127.0.0.53\n"));
+        assert!(parse_linux_fake_ip_route("198.18.0.0/15 dev Meta scope link\n"));
+        assert!(!parse_linux_fake_ip_route("default via 192.168.1.1 dev ens18\n"));
     }
 }

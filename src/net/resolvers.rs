@@ -28,9 +28,9 @@ struct ReferenceEntry {
 static REFERENCES: Mutex<Option<HashMap<ReferenceKey, ReferenceEntry>>> = Mutex::new(None);
 
 const LIVENESS_PORT: u16 = 443;
-const LIVENESS_BUDGET: Duration = Duration::from_millis(250);
+const LIVENESS_BUDGET: Duration = Duration::from_millis(1200);
 const LIVENESS_TTL_ALIVE: Duration = Duration::from_secs(600);
-const LIVENESS_TTL_DEAD: Duration = Duration::from_secs(60);
+const LIVENESS_TTL_DEAD: Duration = Duration::from_secs(20);
 static LIVENESS: Mutex<Option<HashMap<IpAddr, (bool, Instant)>>> = Mutex::new(None);
 static NETWORK_GENERATION: AtomicU64 = AtomicU64::new(0);
 
@@ -162,7 +162,6 @@ pub fn classify(candidate: &[IpAddr], reference: &[IpAddr], proxy: &[IpAddr]) ->
 
 /// TLS-ok IPv4s, fastest first. TCP-open is not enough: a proxy can accept
 /// SYN and still RST or stall the handshake.
-#[cfg(windows)]
 pub fn rank_tls_v4(addrs: &[IpAddr], sni: &str) -> Vec<(Ipv4Addr, u128)> {
     rank_tls_v4_report(addrs, sni).0
 }
@@ -564,15 +563,29 @@ fn race_providers(
     query: &[u8],
     interface: u32,
     early: bool,
+    respect_breaker: bool,
 ) -> (Vec<RaceResult>, Vec<IpAddr>) {
     let deadline = Instant::now() + resolver_pool::BUDGET;
     let (tx, rx) = mpsc::channel();
+    let active_indices = if respect_breaker {
+        resolver_pool::active_provider_indices(pool)
+    } else {
+        (0..pool.len()).collect()
+    };
     for (idx, provider) in pool.iter().cloned().enumerate() {
+        if !active_indices.contains(&idx) {
+            // Skipped due to open circuit breaker: mark Done immediately so
+            // lower-priority healthy providers win without PREFERENCE_GRACE stall.
+            let _ = tx.send(RaceMsg::Done(idx));
+            continue;
+        }
         let query = query.to_vec();
         let tx = tx.clone();
         reuse::run(move || {
+            let mut succeeded = false;
             if let Some((reply, server)) = provider.query(&query, interface) {
                 if is_successful_response(&reply) {
+                    succeeded = true;
                     let addrs = answer_addrs(&reply);
                     let _ = tx.send(RaceMsg::Provider(RaceResult {
                         idx,
@@ -580,6 +593,13 @@ fn race_providers(
                         addrs,
                         server,
                     }));
+                }
+            }
+            if respect_breaker {
+                if succeeded {
+                    resolver_pool::record_provider_success(&provider.name);
+                } else {
+                    resolver_pool::record_provider_failure(&provider.name);
                 }
             }
             let _ = tx.send(RaceMsg::Done(idx));
@@ -839,7 +859,7 @@ fn shared(key: CacheKey, resolve: impl FnOnce() -> Option<ResolveHit>) -> Option
 }
 
 fn resolve_uncached(pool: &[ActiveProvider], query: &[u8], interface: u32) -> Option<ResolveHit> {
-    let (hits, reference) = race_providers(pool, query, interface, true);
+    let (hits, reference) = race_providers(pool, query, interface, true, true);
     let hit = &hits[pick_winner(&hits, &reference)?];
     Some(ResolveHit {
         reply: drop_dead(&hit.reply),
@@ -857,7 +877,8 @@ pub fn substituting_addrs(name: &str, interface: u32) -> Vec<String> {
     if pool.is_empty() {
         return vec![];
     }
-    let (hits, reference) = race_providers(&pool, &build_query(name, 0x5355), interface, false);
+    let (hits, reference) =
+        race_providers(&pool, &build_query(name, 0x5355), interface, false, true);
     substituting_udp_servers(&pool, &hits, &reference)
 }
 
@@ -920,7 +941,8 @@ pub fn candidate_addrs(name: &str, interface: u32) -> Result<Vec<IpAddr>, String
 /// Like `candidate_addrs`, and also reports whether any DNS provider answered.
 pub fn candidate_addrs_report(name: &str, interface: u32) -> Result<(Vec<IpAddr>, bool), String> {
     let pool = resolver_pool::load()?;
-    let (hits, reference) = race_providers(&pool, &build_query(name, 0x524b), interface, false);
+    let (hits, reference) =
+        race_providers(&pool, &build_query(name, 0x524b), interface, false, true);
     Ok((substituted_candidates(&hits, &reference), !hits.is_empty()))
 }
 
@@ -946,7 +968,13 @@ pub fn capabilities(interface: u32) -> Result<Vec<Capability>, String> {
                     scope.spawn(move || {
                         (
                             host,
-                            race_providers(pool, &build_query(host, 0x4341), interface, false),
+                            race_providers(
+                                pool,
+                                &build_query(host, 0x4341),
+                                interface,
+                                false,
+                                false,
+                            ),
                         )
                     })
                 })
@@ -990,6 +1018,7 @@ pub fn verdict_tag(v: Verdict) -> &'static str {
 }
 pub fn invalidate_network_caches() {
     super::dns_https::invalidate_connections();
+    resolver_pool::reset_circuit_breaker();
     NETWORK_GENERATION.fetch_add(1, Ordering::AcqRel);
     if let Ok(mut cache) = PACKETS.lock() {
         *cache = None;
@@ -1572,5 +1601,35 @@ mod tests {
             t0 + Duration::from_secs(36),
             interval,
         ));
+    }
+
+    #[test]
+    fn liveness_tuning_and_circuit_broken_leader_skip_avoid_false_bans_and_grace_stalls() {
+        assert_eq!(LIVENESS_BUDGET, Duration::from_millis(1200));
+        assert_eq!(LIVENESS_TTL_DEAD, Duration::from_secs(20));
+
+        // When provider 0 is pre-marked Done(0) by the circuit breaker, provider 1
+        // finishes immediately with ZERO PREFERENCE_GRACE delay.
+        let rule = Settle {
+            providers: 2,
+            wants_address: true,
+        };
+        let (hits, reference, elapsed, pending) = scheduled_race(
+            vec![
+                (Duration::ZERO, RaceMsg::Done(0)),
+                (
+                    Duration::from_millis(25),
+                    race_hit(1, vec![v4(45, 131, 64, 204)]),
+                ),
+                (Duration::from_millis(25), RaceMsg::Done(1)),
+            ],
+            Duration::from_secs(2),
+            &rule,
+        );
+        // Stops immediately upon receiving provider 1's answer (before even reading Done(1)),
+        // proving ZERO PREFERENCE_GRACE delay when provider 0 is circuit-broken.
+        assert_eq!(elapsed, Duration::from_millis(25));
+        assert_eq!(pending, 1);
+        assert_eq!(hits[pick_winner(&hits, &reference).unwrap()].idx, 1);
     }
 }

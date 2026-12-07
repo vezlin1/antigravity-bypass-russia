@@ -1,14 +1,19 @@
 //! One configuration snapshot for both UDP and RFC 8484 exchanges.
 use super::{client, config, dns_https};
 use std::{
+    collections::HashMap,
     net::Ipv4Addr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-    time::{Duration, SystemTime},
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant, SystemTime},
 };
 
 pub const UDP_TIMEOUT: Duration = Duration::from_millis(800);
 pub const BUDGET: Duration = Duration::from_millis(2800);
+/// Consecutive timeouts/failures before a resolver enters cooldown.
+pub const CIRCUIT_BREAKER_THRESHOLD: u32 = 3;
+/// Cooldown duration after a resolver trips the circuit breaker.
+pub const CIRCUIT_BREAKER_COOLDOWN: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Debug)]
 pub enum Transport {
@@ -175,6 +180,107 @@ pub fn forget_shared() {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct BreakerEntry {
+    consecutive_failures: u32,
+    open_until: Option<Instant>,
+}
+
+/// Per-upstream circuit breaker so a dead resolver (e.g. `dns-ai.ru` timing out)
+/// stops stalling every cache miss with `PREFERENCE_GRACE` / full budget timeouts.
+#[derive(Debug)]
+pub struct CircuitBreaker {
+    threshold: u32,
+    cooldown: Duration,
+    entries: Mutex<HashMap<String, BreakerEntry>>,
+}
+
+impl CircuitBreaker {
+    pub fn new(threshold: u32, cooldown: Duration) -> Self {
+        Self {
+            threshold: threshold.max(1),
+            cooldown,
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn is_open_at(&self, name: &str, now: Instant) -> bool {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(name)
+            .and_then(|entry| entry.open_until)
+            .is_some_and(|until| now < until)
+    }
+
+    pub fn record_success(&self, name: &str) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(name);
+    }
+
+    /// Records a timeout/failure for `name`. Returns `true` if the circuit is
+    /// open (in cooldown) after this failure.
+    pub fn record_failure_at(&self, name: &str, now: Instant) -> bool {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(name.to_string()).or_default();
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        if entry.consecutive_failures >= self.threshold {
+            entry.open_until = Some(now + self.cooldown);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn reset(&self) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+    }
+
+    /// Indices of providers not currently in cooldown. If every provider in
+    /// `providers` is open (e.g. brief offline drop), returns all indices so
+    /// recovery is never blocked for the full cooldown window.
+    pub fn active_indices_at(&self, providers: &[Provider], now: Instant) -> Vec<usize> {
+        let active: Vec<usize> = providers
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, provider)| (!self.is_open_at(&provider.name, now)).then_some(idx))
+            .collect();
+        if active.is_empty() {
+            (0..providers.len()).collect()
+        } else {
+            active
+        }
+    }
+}
+
+static CIRCUIT_BREAKER: OnceLock<CircuitBreaker> = OnceLock::new();
+
+fn global_breaker() -> &'static CircuitBreaker {
+    CIRCUIT_BREAKER
+        .get_or_init(|| CircuitBreaker::new(CIRCUIT_BREAKER_THRESHOLD, CIRCUIT_BREAKER_COOLDOWN))
+}
+
+#[allow(dead_code)]
+pub fn is_provider_in_cooldown(name: &str) -> bool {
+    global_breaker().is_open_at(name, Instant::now())
+}
+
+pub fn record_provider_success(name: &str) {
+    global_breaker().record_success(name);
+}
+
+pub fn record_provider_failure(name: &str) -> bool {
+    global_breaker().record_failure_at(name, Instant::now())
+}
+
+pub fn reset_circuit_breaker() {
+    global_breaker().reset();
+}
+
+pub fn active_provider_indices(providers: &[Provider]) -> Vec<usize> {
+    global_breaker().active_indices_at(providers, Instant::now())
+}
+
 #[cfg(windows)]
 pub fn bootstrap_v4() -> Result<Vec<Ipv4Addr>, String> {
     Ok(load()?
@@ -306,5 +412,63 @@ mod tests {
             .query(&client::build_query("example.test", 3), 0)
             .is_none());
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn circuit_breaker_opens_after_three_consecutive_failures_and_recovers_after_cooldown() {
+        let breaker = CircuitBreaker::new(CIRCUIT_BREAKER_THRESHOLD, CIRCUIT_BREAKER_COOLDOWN);
+        let t0 = Instant::now();
+        let pool = from_config(&config::Config::default()).unwrap();
+        assert_eq!(pool.len(), 2);
+        let p0 = pool[0].name.as_str();
+        let p1 = pool[1].name.as_str();
+
+        // 1 and 2 failures keep the circuit closed.
+        assert!(!breaker.record_failure_at(p0, t0));
+        assert!(!breaker.is_open_at(p0, t0));
+        assert!(!breaker.record_failure_at(p0, t0 + Duration::from_secs(1)));
+        assert!(!breaker.is_open_at(p0, t0 + Duration::from_secs(1)));
+
+        // A success before the threshold resets the consecutive failure counter.
+        breaker.record_success(p0);
+        assert!(!breaker.record_failure_at(p0, t0 + Duration::from_secs(2)));
+        assert!(!breaker.record_failure_at(p0, t0 + Duration::from_secs(3)));
+        assert!(!breaker.is_open_at(p0, t0 + Duration::from_secs(3)));
+
+        // 3rd consecutive failure opens the circuit for 120s.
+        let trip_at = t0 + Duration::from_secs(4);
+        assert!(breaker.record_failure_at(p0, trip_at));
+        assert!(breaker.is_open_at(p0, trip_at));
+        assert!(breaker.is_open_at(p0, trip_at + Duration::from_secs(119)));
+        assert_eq!(
+            breaker.active_indices_at(&pool, trip_at + Duration::from_secs(60)),
+            vec![1]
+        );
+
+        // If ALL providers trip, fallback keeps every provider eligible for recovery.
+        for s in 0..3 {
+            breaker.record_failure_at(p1, trip_at + Duration::from_secs(s));
+        }
+        assert!(breaker.is_open_at(p1, trip_at + Duration::from_secs(10)));
+        assert_eq!(
+            breaker.active_indices_at(&pool, trip_at + Duration::from_secs(10)),
+            vec![0, 1]
+        );
+
+        // After 120s cooldown expires, half-open allows a probe; failing re-opens immediately.
+        let half_open = trip_at + CIRCUIT_BREAKER_COOLDOWN;
+        assert!(!breaker.is_open_at(p0, half_open));
+        assert!(breaker.record_failure_at(p0, half_open));
+        assert!(breaker.is_open_at(p0, half_open + Duration::from_secs(1)));
+
+        // A half-open success fully closes the circuit again.
+        let second_half_open = half_open + CIRCUIT_BREAKER_COOLDOWN;
+        assert!(!breaker.is_open_at(p0, second_half_open));
+        breaker.record_success(p0);
+        assert!(!breaker.record_failure_at(p0, second_half_open + Duration::from_secs(1)));
+
+        // Network change reset clears every open breaker immediately.
+        breaker.reset();
+        assert!(!breaker.is_open_at(p1, trip_at + Duration::from_secs(10)));
     }
 }

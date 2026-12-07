@@ -306,6 +306,36 @@ impl Drop for RouteNotifications {
     }
 }
 
+/// Interval between periodic runtime TLS/HTTP health checks of active pinned relays (3–5 min).
+const PIN_HEALTH_INTERVAL: Duration = Duration::from_secs(240);
+/// Maximum size of `dns_relay.log` before rotating to `dns_relay.log.old`.
+const FATAL_LOG_MAX_BYTES: u64 = 256 * 1024;
+
+/// Single host rotation produced by `rotate_active_relay()`.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayRotation {
+    pub host: String,
+    pub previous: Ipv4Addr,
+    pub current: Ipv4Addr,
+}
+
+/// Summary returned by `rotate_active_relay()`.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RelayRotationReport {
+    pub rotated: Vec<RelayRotation>,
+    pub unchanged: Vec<(String, Ipv4Addr)>,
+}
+
+/// Manually rotates active pinned relays to the next healthy candidate in
+/// `proxy_rank.conf` (or fresh DNS fallback), updating `hosts` / `proxy_rank.conf`
+/// and flushing caches.
+#[allow(dead_code)]
+pub fn rotate_active_relay() -> Result<RelayRotationReport, String> {
+    super::rank::rotate_active_pins()
+}
+
 #[cfg(windows)]
 fn start_network_refresh(policy: RoutePolicy) {
     // Route discovery and recovery can invoke OS utilities. Keep every one of
@@ -320,12 +350,28 @@ fn start_network_refresh(policy: RoutePolicy) {
         }
         let mut state = NetworkRefresh::default();
         let mut previous_error = None;
+        let mut last_pin_check = Instant::now();
+        let mut pin_error: Option<String> = None;
         loop {
             let error = refresh_windows_network(&mut state).err();
             if error != previous_error {
                 match &error {
                     Some(error) => log_event(&format!("Обновление подключения отложено: {error}")),
                     None => log_event("Маршруты и DNS обновлены для текущего подключения"),
+                }
+            }
+            if error.is_none() && last_pin_check.elapsed() >= PIN_HEALTH_INTERVAL {
+                match super::rank::refresh_active_pins(|| notifications.try_recv().is_err()) {
+                    Ok(_) => {
+                        pin_error = None;
+                        last_pin_check = Instant::now();
+                    }
+                    Err(err) => {
+                        if pin_error.as_deref() != Some(err.as_str()) {
+                            log_event(&format!("Проверка резервных адресов отложена: {err}"));
+                            pin_error = Some(err);
+                        }
+                    }
                 }
             }
             let delay = if error.is_some() || state.applied.is_none() {
@@ -337,9 +383,50 @@ fn start_network_refresh(policy: RoutePolicy) {
             // Notifications react immediately to adapter/gateway changes. The
             // timeout covers offline boot, a busy foreground lock and missed
             // notifications without repeatedly spawning utilities on VPNs.
-            let _ = notifications.recv_timeout(delay);
+            let changed = notifications.recv_timeout(delay).is_ok();
+            if changed {
+                super::rank::clear_pin_quarantine();
+            }
         }
     });
+}
+
+#[cfg(not(windows))]
+fn start_network_refresh(policy: RoutePolicy) {
+    let _ = policy;
+    // Cross-platform periodic pin health monitor for macOS and Linux (#95, #96, #105):
+    // every 4 minutes checks active pinned relays and rotates failed/5xx pins to the
+    // next healthy candidate in `proxy_rank.conf`.
+    let _ = thread::Builder::new()
+        .name("ag-pin-health".into())
+        .spawn(|| {
+            let mut retry = false;
+            let mut consecutive_errors: u32 = 0;
+            let mut last_error: Option<String> = None;
+            loop {
+                let delay = if retry {
+                    pin_retry_delay(consecutive_errors)
+                } else {
+                    PIN_HEALTH_INTERVAL
+                };
+                thread::sleep(delay);
+                retry = match super::rank::refresh_active_pins(|| true) {
+                    Ok(all_healthy) => {
+                        last_error = None;
+                        consecutive_errors = 0;
+                        !all_healthy
+                    }
+                    Err(error) => {
+                        consecutive_errors = consecutive_errors.saturating_add(1);
+                        if last_error.as_deref() != Some(error.as_str()) {
+                            log_event(&format!("Проверка резервных адресов отложена: {error}"));
+                            last_error = Some(error);
+                        }
+                        true
+                    }
+                };
+            }
+        });
 }
 
 /// Waits until no route change arrives for `QUIET`, at most `LIMIT` in all;
@@ -366,7 +453,6 @@ fn quiet_after(
     }
 }
 
-#[cfg(any(windows, test))]
 fn pin_retry_delay(consecutive_errors: u32) -> Duration {
     match consecutive_errors {
         0 => Duration::from_secs(10),
@@ -377,6 +463,27 @@ fn pin_retry_delay(consecutive_errors: u32) -> Duration {
     }
 }
 
+#[cfg(any(windows, test))]
+fn next_system_refresh_delay(
+    retry: bool,
+    subscribed: bool,
+    consecutive_pin_errors: u32,
+    since_last_health: Duration,
+    poll: Duration,
+    health_interval: Duration,
+) -> Duration {
+    if retry {
+        return pin_retry_delay(consecutive_pin_errors);
+    }
+    let until_health = health_interval.saturating_sub(since_last_health);
+    if subscribed {
+        // Wake periodically for active pin health checks even without OS route changes (#95, #96, #105).
+        until_health.max(Duration::from_secs(1))
+    } else {
+        poll.min(until_health.max(Duration::from_secs(1)))
+    }
+}
+
 #[cfg(windows)]
 fn refresh_system_network(notifications: &mpsc::Receiver<()>, subscribed: bool) {
     const POLL: Duration = Duration::from_secs(30);
@@ -384,20 +491,21 @@ fn refresh_system_network(notifications: &mpsc::Receiver<()>, subscribed: bool) 
     let mut pin_error: Option<String> = None;
     let mut consecutive_pin_errors: u32 = 0;
     let mut follow_error = None;
+    let mut last_health_check = Instant::now();
     loop {
-        let delay = if retry {
-            pin_retry_delay(consecutive_pin_errors)
-        } else {
-            POLL
-        };
+        let delay = next_system_refresh_delay(
+            retry,
+            subscribed,
+            consecutive_pin_errors,
+            last_health_check.elapsed(),
+            POLL,
+            PIN_HEALTH_INTERVAL,
+        );
         let changed = match notifications.recv_timeout(delay) {
             Ok(()) => true,
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
             Err(mpsc::RecvTimeoutError::Timeout) => false,
         };
-        if !changed && !retry && subscribed {
-            continue;
-        }
         // VPN clients commonly update several routes in succession. Wait for
         // the burst to end so the checks below run once, on the new network.
         if changed {
@@ -405,45 +513,52 @@ fn refresh_system_network(notifications: &mpsc::Receiver<()>, subscribed: bool) 
                 return;
             }
             consecutive_pin_errors = 0;
-            // Clear internal resolver caches only on an actual route change,
-            // never on repeated error retries when the network is unchanged.
+            // Clear internal resolver caches and pin quarantine only on an actual
+            // route change, never on repeated error retries when the network is unchanged.
             resolvers::invalidate_network_caches();
+            super::rank::clear_pin_quarantine();
         }
-        retry = match super::rank::refresh_system_pins(|| notifications.try_recv().is_err()) {
-            Ok(ready) => {
-                pin_error = None;
-                consecutive_pin_errors = 0;
-                !ready
-            }
-            Err(error) => {
-                consecutive_pin_errors = consecutive_pin_errors.saturating_add(1);
-                if pin_error.as_deref() != Some(error.as_str()) {
-                    log_event(&format!("Обновление резервных адресов отложено: {error}"));
-                    pin_error = Some(error);
+        let periodic_due = !changed && !retry && last_health_check.elapsed() >= PIN_HEALTH_INTERVAL;
+        if changed || retry || periodic_due {
+            retry = match super::rank::refresh_active_pins(|| notifications.try_recv().is_err()) {
+                Ok(ready) => {
+                    pin_error = None;
+                    consecutive_pin_errors = 0;
+                    last_health_check = Instant::now();
+                    !ready
                 }
-                true
-            }
-        };
+                Err(error) => {
+                    consecutive_pin_errors = consecutive_pin_errors.saturating_add(1);
+                    if pin_error.as_deref() != Some(error.as_str()) {
+                        log_event(&format!("Обновление резервных адресов отложено: {error}"));
+                        pin_error = Some(error);
+                    }
+                    true
+                }
+            };
+        }
         // A VPN that blocks local DNS appeared or went away: move the web
         // versions of Gemini and AI Studio between the bypass and the VPN.
-        let error = match super::web_rules::follow_network() {
-            Ok(super::web_rules::Follow::Settled) => None,
-            Ok(super::web_rules::Follow::Retry) => {
-                retry = true;
-                None
+        if changed || retry || !subscribed {
+            let error = match super::web_rules::follow_network() {
+                Ok(super::web_rules::Follow::Settled) => None,
+                Ok(super::web_rules::Follow::Retry) => {
+                    retry = true;
+                    None
+                }
+                Err(error) => {
+                    retry = true;
+                    Some(error)
+                }
+            };
+            if error != follow_error {
+                if let Some(error) = &error {
+                    log_event(&format!(
+                        "Переключение правил после смены VPN отложено: {error}"
+                    ));
+                }
+                follow_error = error;
             }
-            Err(error) => {
-                retry = true;
-                Some(error)
-            }
-        };
-        if error != follow_error {
-            if let Some(error) = &error {
-                log_event(&format!(
-                    "Переключение правил после смены VPN отложено: {error}"
-                ));
-            }
-            follow_error = error;
         }
     }
 }
@@ -524,6 +639,10 @@ pub(super) fn mode_conf_path() -> PathBuf {
 
 pub fn listen_conf_path() -> PathBuf {
     log_dir().join("listen.conf")
+}
+
+pub fn service_source_record_path() -> PathBuf {
+    log_dir().join("service-source.sha256")
 }
 
 /// Whether `ip` is a valid loopback address managed by our local DNS relay
@@ -653,14 +772,18 @@ pub(super) fn clear_settings_cache() {
     if let Ok(mut lock) = LISTEN_IP_CACHE.write() {
         *lock = None;
     }
+    invalidate_pin_cache();
+    super::rank::clear_pin_quarantine();
     super::resolver_pool::forget_shared();
 }
 
 #[cfg(windows)]
 const SYSTEM_ROUTE_MARKER: &[u8] = b"windows-system-route-v1\n";
+#[cfg(target_os = "macos")]
+const SYSTEM_ROUTE_MARKER: &[u8] = b"system-route-v1\n";
 
 pub(super) fn load_route_policy() -> Result<RoutePolicy, String> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     match fs::read(mode_conf_path()) {
         Ok(marker) if marker == SYSTEM_ROUTE_MARKER => return Ok(RoutePolicy::System),
         Ok(_) => {}
@@ -671,7 +794,7 @@ pub(super) fn load_route_policy() -> Result<RoutePolicy, String> {
 }
 
 pub(super) fn save_route_policy(policy: RoutePolicy) -> Result<(), String> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if policy == RoutePolicy::System {
         return crate::system::fs_utils::robust_write_file(&mode_conf_path(), SYSTEM_ROUTE_MARKER);
     }
@@ -776,16 +899,34 @@ pub(crate) fn log_line(msg: &str) {
     }
 }
 
-pub fn log_fatal(msg: &str) {
-    let p = log_path();
-    let _ = fs::create_dir_all(log_dir());
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(p) {
+fn rotated_log_path(path: &std::path::Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".old");
+    path.with_file_name(name)
+}
+
+fn log_fatal_to(path: &std::path::Path, msg: &str, max_bytes: u64) {
+    if fs::metadata(path).is_ok_and(|m| m.len() >= max_bytes) {
+        let old = rotated_log_path(path);
+        let _ = fs::remove_file(&old);
+        if fs::rename(path, &old).is_err() {
+            // Fall back to truncating in place if rename is blocked (e.g. reader handle).
+            let _ = fs::OpenOptions::new().write(true).truncate(true).open(path);
+        }
+    }
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let _ = writeln!(f, "[{}] FATAL: {}", ts, msg);
     }
+}
+
+pub fn log_fatal(msg: &str) {
+    let p = log_path();
+    let _ = fs::create_dir_all(log_dir());
+    log_fatal_to(&p, msg, FATAL_LOG_MAX_BYTES);
 }
 
 pub fn run() -> Result<(), String> {
@@ -795,7 +936,6 @@ pub fn run() -> Result<(), String> {
         return Ok(());
     }
     let policy = load_route_policy()?;
-    #[cfg(windows)]
     start_network_refresh(policy);
     let listen_ip = listen_ipv4();
     let addr = format!("{}:{}", listen_ip, LISTEN_PORT);
@@ -865,6 +1005,12 @@ const PIN_REFRESH: Duration = Duration::from_secs(5);
 type Pins = Arc<Vec<(String, Ipv4Addr)>>;
 
 static PIN_CACHE: Mutex<Option<(Instant, Pins)>> = Mutex::new(None);
+
+/// Clears the in-memory pin cache so freshly rotated pins are served immediately.
+pub fn invalidate_pin_cache() {
+    let mut cache = PIN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    *cache = None;
+}
 
 /// Verified addresses for Agent hosts: the current `hosts` pin (it may have
 /// been replaced after a failed health check), else the rank leader.
@@ -948,7 +1094,7 @@ fn relay(query: &[u8], policy: RoutePolicy) -> Option<Vec<u8>> {
 
     let if_index = match policy {
         RoutePolicy::Physical => load_if_index(),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         RoutePolicy::System => 0,
     };
     match resolvers::resolve_best(query, if_index) {
@@ -1363,5 +1509,54 @@ mod tests {
         assert!(is_relay_listen_ip("127.0.0.1"));
         assert!(!is_relay_listen_ip("127.65.71.1"));
         assert!(!is_relay_listen_ip("37.230.192.51"));
+    }
+
+    #[test]
+    fn system_refresh_wakes_periodically_even_when_route_notifications_are_subscribed() {
+        let poll = Duration::from_secs(30);
+        let health = PIN_HEALTH_INTERVAL;
+        // Right after a healthy check, subscribed waits for the full health interval (not forever).
+        let wait = next_system_refresh_delay(false, true, 0, Duration::ZERO, poll, health);
+        assert_eq!(wait, health);
+        // Halfway through the health interval, waits only the remaining time.
+        let half =
+            next_system_refresh_delay(false, true, 0, Duration::from_secs(100), poll, health);
+        assert_eq!(half, Duration::from_secs(140));
+        // When health check is already due, wakes promptly (1s floor, never spins at 0).
+        let due = next_system_refresh_delay(false, true, 0, health, poll, health);
+        assert_eq!(due, Duration::from_secs(1));
+        // On retry, uses exponential backoff regardless of subscription.
+        assert_eq!(
+            next_system_refresh_delay(true, true, 2, Duration::ZERO, poll, health),
+            Duration::from_secs(60)
+        );
+    }
+
+    #[test]
+    fn log_fatal_rotates_to_old_at_size_limit_and_stays_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("dns_relay.log");
+        let old = dir.path().join("dns_relay.log.old");
+        let limit = 128u64;
+
+        // Write 4 entries (~49 bytes each): entries 0..3 exceed 128 bytes so entry 3 triggers rotation.
+        for i in 0..4 {
+            log_fatal_to(&log, &format!("first-batch-entry-{i:02}-payload"), limit);
+        }
+        assert!(old.is_file(), "expected rotated dns_relay.log.old to exist");
+        assert!(fs::metadata(&log).unwrap().len() < limit);
+        let first_old = fs::read_to_string(&old).unwrap();
+        assert!(first_old.contains("first-batch-entry-00"), "{first_old}");
+        let active_log = fs::read_to_string(&log).unwrap();
+        assert!(active_log.contains("first-batch-entry-03"), "{active_log}");
+
+        // Second rotation cleanly replaces dns_relay.log.old (important on Windows).
+        for i in 0..4 {
+            log_fatal_to(&log, &format!("second-batch-entry-{i:02}-payload"), limit);
+        }
+        assert!(old.is_file());
+        assert!(fs::metadata(&log).unwrap().len() < limit);
+        let second_old = fs::read_to_string(&old).unwrap();
+        assert!(second_old.contains("second-batch-entry-"), "{second_old}");
     }
 }

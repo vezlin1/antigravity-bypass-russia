@@ -1,5 +1,9 @@
 //! macOS /etc/resolver files, with one transaction per normalized domain.
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
 
 const MARKER: &str = "# ANTIGRAVITY-BYPASS-RUSSIA";
 
@@ -55,41 +59,106 @@ pub fn prepare(
     Ok(rules.into_iter().collect())
 }
 
-pub fn apply(directory: &Path, rules: &[(String, String)]) -> Result<(), String> {
+fn build_resolver_content(domain: &str, servers: &str) -> Result<String, String> {
+    let mut content = format!("{MARKER}\ndomain {domain}\n");
+    for server in servers.split(';').filter(|s| !s.is_empty()) {
+        let ip: std::net::IpAddr = server.parse().map_err(|_| "Некорректный DNS-сервер")?;
+        content.push_str(&format!("nameserver {ip}\n"));
+    }
+    // The local worker may need the complete HTTPS DNS deadline before a
+    // provider answers. Keep the shorter timeout for direct UDP resolvers.
+    let timeout = if servers.split(';').any(|s| {
+        s.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+    }) {
+        5
+    } else {
+        2
+    };
+    content.push_str(&format!("port 53\nsearch_order 1\ntimeout {timeout}\n"));
+    Ok(content)
+}
+
+struct AppliedResolver {
+    path: PathBuf,
+    before: Option<Vec<u8>>,
+    written: Vec<u8>,
+}
+
+fn rollback_applied(applied: Vec<AppliedResolver>) -> Result<(), String> {
+    let mut errors = Vec::new();
+    for entry in applied.into_iter().rev() {
+        let result = match entry.before {
+            None => crate::system::journal::restore(&entry.path).map(|_| ()),
+            Some(previous) => crate::system::journal::apply(
+                &entry.path,
+                Some(entry.written.as_slice()),
+                &previous,
+                "split-dns",
+            ),
+        };
+        if let Err(error) = result {
+            errors.push(format!("{}: {error}", entry.path.display()));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+fn apply_with(
+    directory: &Path,
+    rules: &[(String, String)],
+    mut write_resolver: impl FnMut(&Path, Option<&[u8]>, &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
     let rules = prepare(directory, rules)?;
     fs::create_dir_all(directory).map_err(|e| e.to_string())?;
+    let mut applied: Vec<AppliedResolver> = Vec::with_capacity(rules.len());
     for (domain, servers) in rules {
         let path = directory.join(&domain);
-        let before = match fs::read(&path) {
-            Ok(bytes) => Some(bytes),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.to_string()),
-        };
-        let mut content = format!("{MARKER}\ndomain {domain}\n");
-        for server in servers.split(';').filter(|s| !s.is_empty()) {
-            let ip: std::net::IpAddr = server.parse().map_err(|_| "Некорректный DNS-сервер")?;
-            content.push_str(&format!("nameserver {ip}\n"));
-        }
-        // The local worker may need the complete HTTPS DNS deadline before a
-        // provider answers. Keep the shorter timeout for direct UDP resolvers.
-        let timeout = if servers.split(';').any(|s| {
-            s.parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-        }) {
-            5
-        } else {
-            2
-        };
-        content.push_str(&format!("port 53\nsearch_order 1\ntimeout {timeout}\n"));
-        crate::system::journal::apply(&path, before.as_deref(), content.as_bytes(), "split-dns")?;
-        #[cfg(unix)]
-        if before.is_none() {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o644))
-                .map_err(|e| e.to_string())?;
+        let step: Result<(), String> = (|| {
+            let before = match fs::read(&path) {
+                Ok(bytes) => Some(bytes),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.to_string()),
+            };
+            let content = build_resolver_content(&domain, &servers)?;
+            let bytes = content.into_bytes();
+            write_resolver(&path, before.as_deref(), &bytes)?;
+            let was_created = before.is_none();
+            applied.push(AppliedResolver {
+                path: path.clone(),
+                before,
+                written: bytes,
+            });
+            #[cfg(unix)]
+            if was_created {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o644))
+                    .map_err(|e| e.to_string())?;
+            }
+            #[cfg(not(unix))]
+            let _ = was_created;
+            Ok(())
+        })();
+        if let Err(error) = step {
+            return match rollback_applied(applied) {
+                Ok(()) => Err(error),
+                Err(rollback_error) => Err(format!(
+                    "{error}. Не удалось откатить /etc/resolver: {rollback_error}"
+                )),
+            };
         }
     }
     Ok(())
+}
+
+pub fn apply(directory: &Path, rules: &[(String, String)]) -> Result<(), String> {
+    apply_with(directory, rules, |path, before, after| {
+        crate::system::journal::apply(path, before, after, "split-dns")
+    })
 }
 
 pub fn remove(directory: &Path, domains: &[&str]) -> Vec<String> {
@@ -222,5 +291,69 @@ mod tests {
                 & 0o777,
             0o644
         );
+    }
+
+    #[test]
+    fn mid_apply_failure_removes_all_newly_created_resolver_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let rules = vec![
+            ("a.example.test".into(), "127.0.0.1".into()),
+            ("b.example.test".into(), "127.0.0.1".into()),
+            ("c.example.test".into(), "127.0.0.1".into()),
+        ];
+        let mut writes = 0usize;
+        let err = apply_with(dir.path(), &rules, |path, before, after| {
+            writes += 1;
+            if writes == 3 {
+                return Err("injected disk full on 3rd resolver".into());
+            }
+            crate::system::journal::apply(path, before, after, "split-dns")
+        })
+        .unwrap_err();
+        assert!(err.contains("injected disk full"), "{err}");
+        for domain in ["a.example.test", "b.example.test", "c.example.test"] {
+            assert!(
+                !dir.path().join(domain).exists(),
+                "expected {domain} to be rolled back"
+            );
+        }
+    }
+
+    #[test]
+    fn mid_apply_failure_restores_modified_and_removes_created_resolver_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let initial = vec![("a.example.test".into(), "127.0.0.1".into())];
+        apply(dir.path(), &initial).unwrap();
+        let original_a = fs::read(dir.path().join("a.example.test")).unwrap();
+
+        let updated = vec![
+            ("a.example.test".into(), "192.0.2.1".into()),
+            ("b.example.test".into(), "192.0.2.2".into()),
+            ("c.example.test".into(), "192.0.2.3".into()),
+        ];
+        let mut writes = 0usize;
+        let err = apply_with(dir.path(), &updated, |path, before, after| {
+            writes += 1;
+            if writes == 3 {
+                return Err("injected failure on c.example.test".into());
+            }
+            crate::system::journal::apply(path, before, after, "split-dns")
+        })
+        .unwrap_err();
+        assert!(err.contains("injected failure"), "{err}");
+
+        // Existing managed file is restored byte-for-byte and remains journal-valid.
+        assert_eq!(fs::read(dir.path().join("a.example.test")).unwrap(), original_a);
+        assert!(
+            crate::system::journal::verify_recorded_file(&dir.path().join("a.example.test"))
+                .unwrap()
+        );
+        // Newly created b.example.test is removed; c.example.test was never written.
+        assert!(!dir.path().join("b.example.test").exists());
+        assert!(!dir.path().join("c.example.test").exists());
+
+        // Subsequent remove still cleanly deletes the restored a.example.test.
+        assert!(remove(dir.path(), &["a.example.test"]).is_empty());
+        assert!(!dir.path().join("a.example.test").exists());
     }
 }

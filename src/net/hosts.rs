@@ -7,12 +7,31 @@ use std::path::{Path, PathBuf};
 const START_MARK: &str = "# BEGIN ANTIGRAVITY-BYPASS-RUSSIA";
 const END_MARK: &str = "# END ANTIGRAVITY-BYPASS-RUSSIA";
 
+#[cfg(target_os = "windows")]
+fn system_windows_directory() -> Option<PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+
+    let mut buffer = vec![0u16; 260];
+    loop {
+        let length =
+            unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+        if length == 0 || length > 32768 {
+            return None;
+        }
+        if (length as usize) < buffer.len() {
+            return Some(OsString::from_wide(&buffer[..length as usize]).into());
+        }
+        buffer.resize(length as usize, 0);
+    }
+}
+
 pub fn hosts_path() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
-        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
-        PathBuf::from(root)
-            .join("System32")
+        // Never trust the spoofable `SystemRoot` environment variable (#87).
+        let root = system_windows_directory().unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        root.join("System32")
             .join("drivers")
             .join("etc")
             .join("hosts")
@@ -25,25 +44,61 @@ pub fn hosts_path() -> PathBuf {
 
 pub fn write_entries(entries: &[(String, Ipv4Addr)]) -> Result<(), String> {
     let path = hosts_path();
-    if write_entries_at(&path, entries)? {
-        log_repair(&path);
+    if let Some(backup) = write_entries_at(&path, entries)? {
+        log_repair(&backup);
     }
     Ok(())
 }
 
-fn log_repair(path: &Path) {
+fn log_repair(backup: &Path) {
     super::relay::log_event(&format!(
         "Блок hosts был повреждён и восстановлен; прежний файл сохранён в {}",
-        backup_path(path).display()
+        backup.display()
     ));
 }
 
-fn backup_path(path: &Path) -> PathBuf {
-    path.with_file_name("hosts.antigravity-bypass.bak")
+fn timestamped_backup_path(path: &Path, unix_secs: u64, seq: u32) -> PathBuf {
+    let name = if seq == 0 {
+        format!("hosts.antigravity-bypass-{unix_secs}.bak")
+    } else {
+        format!("hosts.antigravity-bypass-{unix_secs}-{seq}.bak")
+    };
+    path.with_file_name(name)
 }
 
-/// Returns whether damaged block boundaries were repaired (a backup was saved).
-fn write_entries_at(p: &Path, entries: &[(String, Ipv4Addr)]) -> Result<bool, String> {
+fn write_unique_backup(path: &Path, original: &[u8]) -> Result<PathBuf, std::io::Error> {
+    use std::io::Write;
+    let unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    for seq in 0..1000u32 {
+        let candidate = timestamped_backup_path(path, unix_secs, seq);
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        match opts.open(&candidate) {
+            Ok(mut file) => {
+                file.write_all(original)?;
+                file.sync_all()?;
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "не удалось подобрать уникальное имя резервной копии hosts",
+    ))
+}
+
+/// Returns `Some(backup_path)` when damaged block boundaries were repaired.
+fn write_entries_at(p: &Path, entries: &[(String, Ipv4Addr)]) -> Result<Option<PathBuf>, String> {
     // Windows hosts can contain legacy-encoded comments. Only our ASCII block
     // needs parsing; decoding the complete file would reject or change user bytes.
     let original = match fs::read(p) {
@@ -52,7 +107,7 @@ fn write_entries_at(p: &Path, entries: &[(String, Ipv4Addr)]) -> Result<bool, St
         Err(e) => return Err(format!("Чтение hosts: {e}")),
     };
 
-    let (stripped, repaired) = strip_or_repair(p, &original)?;
+    let (stripped, repaired_backup) = strip_or_repair(p, &original)?;
     let mut block = String::new();
     block.push_str(START_MARK);
     block.push('\n');
@@ -67,33 +122,33 @@ fn write_entries_at(p: &Path, entries: &[(String, Ipv4Addr)]) -> Result<bool, St
     let mut combined = block.into_bytes();
     combined.extend_from_slice(&stripped);
     if combined == original {
-        return Ok(false);
+        return Ok(None);
     }
 
     safe_write_hosts(p, &original, &combined)?;
-    Ok(repaired)
+    Ok(repaired_backup)
 }
 
 pub fn remove_entries() -> Result<(), String> {
     let path = hosts_path();
-    if remove_entries_at(&path)? {
-        log_repair(&path);
+    if let Some(backup) = remove_entries_at(&path)? {
+        log_repair(&backup);
     }
     Ok(())
 }
 
-/// Returns whether damaged block boundaries were repaired (a backup was saved).
-fn remove_entries_at(p: &Path) -> Result<bool, String> {
+/// Returns `Some(backup_path)` when damaged block boundaries were repaired.
+fn remove_entries_at(p: &Path) -> Result<Option<PathBuf>, String> {
     let original = match fs::read(p) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("Чтение hosts: {e}")),
     };
-    let (stripped, repaired) = strip_or_repair(p, &original)?;
+    let (stripped, repaired_backup) = strip_or_repair(p, &original)?;
     if stripped != original {
         safe_write_hosts(p, &original, &stripped)?;
     }
-    Ok(repaired)
+    Ok(repaired_backup)
 }
 
 /// Strips our block. If its boundaries are damaged (a lone, repeated or
@@ -101,16 +156,25 @@ fn remove_entries_at(p: &Path) -> Result<bool, String> {
 /// repairs conservatively: drops marker lines and only those lines inside a
 /// marked region that look like our pins (an IP followed by Google hosts).
 /// Every other line is kept byte-for-byte. The original file is saved next
-/// to `hosts` first; without that backup nothing is written.
-fn strip_or_repair(path: &Path, original: &[u8]) -> Result<(Vec<u8>, bool), String> {
+/// to `hosts` under a unique timestamped `.bak` filename first (#58); without
+/// that backup nothing is written.
+fn strip_or_repair(path: &Path, original: &[u8]) -> Result<(Vec<u8>, Option<PathBuf>), String> {
+    strip_or_repair_with(path, original, write_unique_backup)
+}
+
+fn strip_or_repair_with(
+    path: &Path,
+    original: &[u8],
+    save_backup: impl FnOnce(&Path, &[u8]) -> Result<PathBuf, std::io::Error>,
+) -> Result<(Vec<u8>, Option<PathBuf>), String> {
     let error = match strip_block(original) {
-        Ok(stripped) => return Ok((stripped, false)),
+        Ok(stripped) => return Ok((stripped, None)),
         Err(error) => error,
     };
     let repaired = repair_block(original);
-    fs::write(backup_path(path), original)
+    let backup = save_backup(path, original)
         .map_err(|e| format!("{error}; резервную копию hosts сохранить не удалось: {e}"))?;
-    Ok((repaired, true))
+    Ok((repaired, Some(backup)))
 }
 
 fn repair_block(text: &[u8]) -> Vec<u8> {
@@ -381,11 +445,22 @@ mod tests {
             // Unterminated block followed by a user line.
             [user, unterminated.as_bytes(), b"10.0.0.5 nas.local\r\n"].concat(),
         ];
+        let mut seen_backups = std::collections::HashSet::new();
         for bytes in damaged {
             assert!(parse_owned_entries(&bytes).is_err());
             fs::write(&path, &bytes).unwrap();
-            assert!(write_entries_at(&path, &entries).unwrap());
-            assert_eq!(fs::read(backup_path(&path)).unwrap(), bytes);
+            let backup = write_entries_at(&path, &entries).unwrap().unwrap();
+            let backup_name = backup.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(
+                backup_name.starts_with("hosts.antigravity-bypass-")
+                    && backup_name.ends_with(".bak"),
+                "{backup_name}"
+            );
+            assert!(
+                seen_backups.insert(backup.clone()),
+                "repeated repair overwrote existing backup {backup:?}"
+            );
+            assert_eq!(fs::read(&backup).unwrap(), bytes);
             let applied = fs::read(&path).unwrap();
             assert_eq!(parse_owned_entries(&applied).unwrap(), entries);
             let text = String::from_utf8_lossy(&applied);
@@ -399,10 +474,17 @@ mod tests {
             );
 
             fs::write(&path, &bytes).unwrap();
-            assert!(remove_entries_at(&path).unwrap());
+            let remove_backup = remove_entries_at(&path).unwrap().unwrap();
+            assert!(seen_backups.insert(remove_backup.clone()));
+            assert_eq!(fs::read(&remove_backup).unwrap(), bytes);
             let removed = fs::read(&path).unwrap();
             assert!(parse_owned_entries(&removed).unwrap().is_empty());
             assert!(!String::from_utf8_lossy(&removed).contains("ANTIGRAVITY-BYPASS-RUSSIA"));
+        }
+        // Every backup from all repeated repairs must still exist intact on disk (#58).
+        assert_eq!(seen_backups.len(), 8);
+        for backup in seen_backups {
+            assert!(backup.is_file(), "missing preserved backup {backup:?}");
         }
     }
 
@@ -412,11 +494,30 @@ mod tests {
         let path = dir.path().join("hosts");
         let bytes = format!("127.0.0.1 localhost\n{END_MARK}\n");
         fs::write(&path, &bytes).unwrap();
-        // A directory in place of the backup file makes the backup fail.
-        fs::create_dir(backup_path(&path)).unwrap();
-        let error = remove_entries_at(&path).unwrap_err();
+        let error = strip_or_repair_with(&path, bytes.as_bytes(), |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "backup denied",
+            ))
+        })
+        .unwrap_err();
         assert!(error.contains("резервную копию"), "{error}");
         assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_hosts_path_uses_system_windows_directory() {
+        let sys_win = system_windows_directory().expect("GetSystemWindowsDirectoryW");
+        assert!(sys_win.is_absolute());
+        assert_eq!(
+            hosts_path(),
+            sys_win
+                .join("System32")
+                .join("drivers")
+                .join("etc")
+                .join("hosts")
+        );
     }
 
     #[cfg(windows)]

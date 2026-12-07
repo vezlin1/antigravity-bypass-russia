@@ -7,7 +7,7 @@ use std::{fs, path::PathBuf};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RoutePolicy {
     Physical,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     System,
 }
 

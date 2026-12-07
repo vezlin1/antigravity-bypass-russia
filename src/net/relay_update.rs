@@ -15,6 +15,10 @@ impl RelayUpdate {
             super::relay::upstream_conf_path(),
             super::relay::mode_conf_path(),
             super::relay::listen_conf_path(),
+            super::relay::service_source_record_path(),
+            super::rank::rank_path(),
+            #[cfg(windows)]
+            super::relay::log_dir().join("dns-rules.json"),
             #[cfg(target_os = "linux")]
             super::linux_dns::state_path(),
         ];
@@ -30,6 +34,12 @@ impl RelayUpdate {
 
     pub(super) fn start(&mut self) -> Result<(), String> {
         crate::system::service::enable(self.previous.registered, &mut self.replacement_attempted)
+    }
+
+    /// Commits the staged relay update once every downstream setup step
+    /// (`hosts`, NRPT / split-DNS / Linux DNS, and cache flush) has succeeded.
+    pub(super) fn commit(self) {
+        let _ = self;
     }
 
     pub(super) fn rollback(self) -> Result<(), String> {
@@ -177,5 +187,37 @@ mod tests {
             allow_relay_fallback(Err("port 53 blocked".into()), previously_healthy, true),
             Ok(Some("port 53 blocked".into()))
         );
+    }
+
+    #[test]
+    fn deferred_commit_rollback_restores_service_source_sha256_and_listen_conf() {
+        let dir = tempfile::tempdir().unwrap();
+        let listen_conf = dir.path().join("listen.conf");
+        let source_sha = dir.path().join("service-source.sha256");
+        let rank_conf = dir.path().join("proxy_rank.conf");
+        fs::write(&listen_conf, b"127.0.0.53\n").unwrap();
+        fs::write(&source_sha, b"old-source-hash old-installed-hash\n").unwrap();
+
+        let settings = [listen_conf.clone(), source_sha.clone(), rank_conf.clone()]
+            .into_iter()
+            .map(Setting::capture)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+
+        // Simulate staged relay start succeeding, followed by a late apply failure before commit().
+        fs::write(&listen_conf, b"127.0.0.54\n").unwrap();
+        fs::write(&source_sha, b"new-source-hash new-installed-hash\n").unwrap();
+        fs::write(&rank_conf, b"new rank\n").unwrap();
+        let late_apply: Result<(), String> =
+            Err("simulated late nrpt/hosts failure before commit".into());
+        let err = finish_staging(late_apply, || restore_settings(settings)).unwrap_err();
+        assert!(err.contains("simulated late nrpt/hosts failure"), "{err}");
+
+        assert_eq!(fs::read(&listen_conf).unwrap(), b"127.0.0.53\n");
+        assert_eq!(
+            fs::read(&source_sha).unwrap(),
+            b"old-source-hash old-installed-hash\n"
+        );
+        assert!(!rank_conf.exists());
     }
 }

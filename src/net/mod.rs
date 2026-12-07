@@ -323,7 +323,7 @@ mod tests {
     }
 
     #[test]
-    fn compatibility_requires_the_specific_agent_host_but_not_for_a_studio_suffix() {
+    fn compatibility_requires_covered_agent_hosts_and_reports_suffix_conflicts() {
         use super::*;
         let inventory = nrpt::NrptInventory {
             foreign_rules: vec![nrpt::ForeignRule {
@@ -354,7 +354,14 @@ mod tests {
         ];
         let plan = inventory.plan(&desired);
         let coverage = compatibility_coverage(&plan, &[], false);
-        assert_eq!(coverage.agent_hosts, ["daily-cloudcode-pa.googleapis.com"]);
+        // Suffix `.generativelanguage.googleapis.com` covers both the suffix and exact apex.
+        assert_eq!(
+            coverage.agent_hosts,
+            [
+                "daily-cloudcode-pa.googleapis.com",
+                "generativelanguage.googleapis.com",
+            ]
+        );
         assert!(!coverage.browser_rules_effective);
         assert!(coverage
             .notes
@@ -368,6 +375,23 @@ mod tests {
             .notes
             .iter()
             .all(|note| !note.contains("unrelated.test")));
+
+        // Broad parent suffix `.googleapis.com` is also reported in preserved notes.
+        let parent_inv = nrpt::NrptInventory {
+            foreign_rules: vec![nrpt::ForeignRule {
+                id: "corp-google".into(),
+                namespaces: vec![".googleapis.com".into()],
+                nameservers: vec!["192.0.2.99".into()],
+                display_name: "Corp Split DNS".into(),
+            }],
+            policy_present: false,
+        };
+        let parent_plan = parent_inv.plan(&desired);
+        let parent_cov = compatibility_coverage(&parent_plan, &[], false);
+        assert!(parent_cov
+            .notes
+            .iter()
+            .any(|note| note.contains("Corp Split DNS") && note.contains(".googleapis.com")));
     }
 
     #[test]
@@ -429,6 +453,38 @@ mod tests {
         assert!(!may_disable_system_doh(&[&foreign, &clean], &plan));
         let hosts_only = clean.plan(&[("example.test".into(), String::new())]);
         assert!(!may_disable_system_doh(&[&clean], &hosts_only));
+
+        // Windows DoH policy decision (#81):
+        // - Active local NRPT with no foreign rules/policy => Disable system DoH.
+        assert_eq!(
+            decide_windows_doh_action(&[&clean, &clean], &plan),
+            WindowsDohAction::Disable
+        );
+        // - Active local NRPT with non-overlapping foreign rules => Preserve system DoH.
+        assert_eq!(
+            decide_windows_doh_action(&[&clean, &foreign], &plan),
+            WindowsDohAction::Preserve
+        );
+        // - Hosts-only (no active local NRPT rules) => Restore prior DoH backup if any.
+        assert_eq!(
+            decide_windows_doh_action(&[&clean], &hosts_only),
+            WindowsDohAction::Restore
+        );
+    }
+
+    #[test]
+    fn hosts_access_denied_recognizes_access_denied_and_sharing_violation() {
+        for msg in [
+            "Отказано в доступе. (os error 5)",
+            "Access is denied. (os error 5)",
+            "Permission denied",
+            "Процесс не может получить доступ к файлу, так как этот файл занят другим процессом. (os error 32)",
+            "The process cannot access the file because it is being used by another process. (os error 32)",
+            "ERROR_SHARING_VIOLATION: sharing violation",
+        ] {
+            assert!(super::is_hosts_access_denied(msg), "{msg}");
+        }
+        assert!(!super::is_hosts_access_denied("No such file or directory (os error 2)"));
     }
 }
 
@@ -579,7 +635,12 @@ fn compatibility_coverage(
         let domains: Vec<_> = rule
             .namespaces
             .iter()
-            .filter(|name| unavailable.contains(&normalize(name)))
+            .filter(|name| {
+                unavailable.contains(&normalize(name))
+                    || unavailable
+                        .iter()
+                        .any(|skipped| nrpt::namespace_covers(name, skipped))
+            })
             .map(String::as_str)
             .collect();
         if !domains.is_empty() {
@@ -625,6 +686,32 @@ fn may_disable_system_doh(
         && inventories
             .iter()
             .all(|inventory| inventory.foreign_rules.is_empty() && !inventory.policy_present)
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowsDohAction {
+    /// Local NRPT rules are active and no foreign/policy NRPT conflicts exist:
+    /// disable Windows auto-DoH so queries cannot bypass the local NRPT relay (#81).
+    Disable,
+    /// No local NRPT rules are active (e.g. hosts-only fallback): restore any prior backup.
+    Restore,
+    /// Foreign NRPT rules or Group Policy exist: preserve existing DNS/DoH settings.
+    Preserve,
+}
+
+#[cfg(any(windows, test))]
+fn decide_windows_doh_action(
+    inventories: &[&nrpt::NrptInventory],
+    plan: &nrpt::CompatibilityPlan,
+) -> WindowsDohAction {
+    if may_disable_system_doh(inventories, plan) {
+        WindowsDohAction::Disable
+    } else if plan.rules.is_empty() {
+        WindowsDohAction::Restore
+    } else {
+        WindowsDohAction::Preserve
+    }
 }
 
 /// Serialize foreground setup and background OS/configuration writers. The DNS
@@ -679,9 +766,11 @@ fn try_lock_configuration_file(
 pub fn apply_dns_rules(
     progress: &mut dyn FnMut(SetupProgress<'_>),
 ) -> Result<NetworkSetup, String> {
-    #[cfg(windows)]
+    // On Windows and macOS (#60), use RoutePolicy::System honestly instead of
+    // binding sockets to VPN `utun*` or relying on no-op physical host routes.
+    #[cfg(any(windows, target_os = "macos"))]
     let policy = RoutePolicy::System;
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let policy = RoutePolicy::Physical;
     apply_dns_rules_with(policy, progress)
 }
@@ -760,15 +849,11 @@ fn apply_dns_rules_with(
         compatibility_notes.push(note);
     }
     let active_listen_ip_str = active_listen_ip.to_string();
-    #[cfg(windows)]
-    let hosts_fallback;
-    #[cfg(not(windows))]
-    let hosts_fallback = false;
 
     progress(Working("определяем подключение к интернету"));
     let egress = match policy {
         RoutePolicy::Physical => crate::net::egress::detect(),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         RoutePolicy::System => None,
     };
     let if_index = egress.as_ref().map(|e| e.if_index).unwrap_or(0);
@@ -816,8 +901,13 @@ fn apply_dns_rules_with(
         progress(Stage(SetupStage::Service));
         progress(Working("запускаем фоновую службу"));
         let mut browser_missing = Vec::new();
+        const RELAY_READY_TIMEOUT: Duration = if cfg!(target_os = "macos") {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_secs(4)
+        };
         let startup = update.start().and_then(|()| {
-            if !wait_for_ready(Duration::from_secs(4), |t| {
+            if !wait_for_ready(RELAY_READY_TIMEOUT, |t| {
                 relay_ready_on(active_listen_ip, t)
             }) {
                 if foreign_dns_on_port_53_at(active_listen_ip) {
@@ -844,7 +934,10 @@ fn apply_dns_rules_with(
                     };
                     return Err(summary.ui_conflict_message());
                 }
-                return Err("DNS-релей не подтвердил готовность за 4с".into());
+                return Err(format!(
+                    "DNS-релей не подтвердил готовность за {}с",
+                    RELAY_READY_TIMEOUT.as_secs()
+                ));
             }
             // Probe HEALTH_NAME on primary DNS port 53 to distinguish WFP/firewall
             // blocking ag_dns:53 from upstream DoH resolution failure (#76).
@@ -913,8 +1006,11 @@ fn apply_dns_rules_with(
             error
         }
     });
+    // Keep `update` alive across the entire apply phase (`hosts`, NRPT / split_dns /
+    // linux_dns, and `flush_dns_cache`) so any mid-setup failure cleanly rolls back
+    // the staged relay update rather than leaving a half-applied state (#87).
     let (ranked, skip_primary, relay_error, browser_missing) =
-        relay_update::finish_staging(staged, || match update {
+        relay_update::finish_staging(staged, || match update.take() {
             Some(update) => {
                 let result = update.rollback();
                 crate::diagnostics::attempt::note_staging_rollback(result.is_ok());
@@ -922,241 +1018,336 @@ fn apply_dns_rules_with(
             }
             None => Ok(()),
         })?;
-    if skip_primary {
-        compatibility_notes.push(format!(
-            "{PRIMARY_CLOUD_CODE}: недоступен из этой сети, клиенты переключаются на daily"
-        ));
+
+    let prev_hosts_owned = hosts::owned_entries().ok();
+    let mut hosts_modified = false;
+    #[cfg(windows)]
+    let mut nrpt_applied = false;
+    #[cfg(windows)]
+    let mut doh_disabled_this_run = false;
+
+    struct ApplyOutcome {
+        sub_notes: Vec<String>,
+        relay_ok: bool,
+        hosts_fallback: bool,
+        browser_dns_confirmed: bool,
+        hosts_write_blocked: bool,
+        relay_note: String,
     }
 
-    let mut sub_notes = Vec::new();
-    let mut agent_rules: Vec<_> = NRPT_AGENT
-        .iter()
-        .map(|name| (name.to_string(), Vec::new()))
-        .collect();
-    let mut studio_subs: Vec<String> = Vec::new();
-    if !udp_ips.is_empty() {
-        progress(Working("проверяем запасные серверы адресов"));
-        let substitutions = substitutions_by_host(
-            agent_rules
-                .iter()
-                .map(|(name, _)| name.as_str())
-                .chain(SUBSTITUTION_CANARIES.iter().copied()),
-            |host| resolvers::substituting_addrs(host, if_index),
-        );
-        for (name, subs) in &mut agent_rules {
-            let host = name.trim_start_matches('.');
-            *subs = substitutions[host].clone();
-            if subs.is_empty() {
-                sub_notes.push(format!("{host}: подмена через прямой UDP не подтверждена"));
-            } else {
-                sub_notes.push(format!("{host}: {}", subs.join(", ")));
-            }
+    let apply_phase: Result<ApplyOutcome, String> = (|| {
+        if skip_primary {
+            compatibility_notes.push(format!(
+                "{PRIMARY_CLOUD_CODE}: недоступен из этой сети, клиенты переключаются на daily"
+            ));
         }
-        for name in SUBSTITUTION_CANARIES {
-            let host = name.trim_start_matches('.');
-            for s in &substitutions[host] {
-                if !studio_subs.contains(s) {
-                    studio_subs.push(s.clone());
+
+        let mut sub_notes = Vec::new();
+        let mut agent_rules: Vec<_> = NRPT_AGENT
+            .iter()
+            .map(|name| (name.to_string(), Vec::new()))
+            .collect();
+        let mut studio_subs: Vec<String> = Vec::new();
+        if !udp_ips.is_empty() {
+            progress(Working("проверяем запасные серверы адресов"));
+            let substitutions = substitutions_by_host(
+                agent_rules
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .chain(SUBSTITUTION_CANARIES.iter().copied()),
+                |host| resolvers::substituting_addrs(host, if_index),
+            );
+            for (name, subs) in &mut agent_rules {
+                let host = name.trim_start_matches('.');
+                *subs = substitutions[host].clone();
+                if subs.is_empty() {
+                    sub_notes.push(format!("{host}: подмена через прямой UDP не подтверждена"));
+                } else {
+                    sub_notes.push(format!("{host}: {}", subs.join(", ")));
                 }
             }
+            for name in SUBSTITUTION_CANARIES {
+                let host = name.trim_start_matches('.');
+                for s in &substitutions[host] {
+                    if !studio_subs.contains(s) {
+                        studio_subs.push(s.clone());
+                    }
+                }
+            }
+            if studio_subs.is_empty() {
+                sub_notes.push("Studio/Gemini: подмена через прямой UDP не подтверждена".into());
+            } else {
+                sub_notes.push(format!("Studio/Gemini: {}", studio_subs.join(", ")));
+            }
         }
-        if studio_subs.is_empty() {
-            sub_notes.push("Studio/Gemini: подмена через прямой UDP не подтверждена".into());
-        } else {
-            sub_notes.push(format!("Studio/Gemini: {}", studio_subs.join(", ")));
-        }
-    }
-    let _ = (&agent_rules, &studio_subs);
-    // The background service rewrites these same rules when the VPN is
-    // turned on or off (see web_rules).
-    #[cfg(windows)]
-    let mut followed_rules = web_rules::SavedRules {
-        agent: agent_rules.clone(),
-        studio: studio_subs.clone(),
-        udp_fallback: udp_ips.clone(),
-        skip_primary,
-        via_relay: false,
-        switched_at_ms: None,
-    };
-    #[cfg(not(target_os = "linux"))]
-    let agent_rules: Vec<_> = agent_rules
-        .iter()
-        .map(|(name, servers)| {
-            (
-                name.clone(),
-                servers.iter().map(String::as_str).collect::<Vec<_>>(),
-            )
-        })
-        .collect();
-    #[cfg(not(target_os = "linux"))]
-    let studio_subs: Vec<_> = studio_subs.iter().map(String::as_str).collect();
-    #[cfg(not(target_os = "linux"))]
-    let udp_fallback: Vec<_> = udp_ips.iter().map(String::as_str).collect();
-    for note in crate::net::rank::format_notes(&ranked) {
-        sub_notes.push(note);
-    }
-    let relay_ok = relay_error.is_none();
-    let browser_dns_confirmed = relay_ok && browser_missing.is_empty();
-    let relay_note = relay_error.unwrap_or_default();
-    if !browser_missing.is_empty() {
-        compatibility_notes.push(format!(
-            "Gemini/AI Studio: релей не вернул пригодный A-ответ для {}",
-            browser_missing.join(", ")
-        ));
-    }
-    if !relay_ok && udp_ips.is_empty() {
+        let _ = (&agent_rules, &studio_subs);
+        // The background service rewrites these same rules when the VPN is
+        // turned on or off (see web_rules).
         #[cfg(windows)]
-        compatibility_notes.push(format!(
-            "{relay_note}. Подключение Antigravity проверяется через hosts"
-        ));
-    }
-    if !relay_ok && pool.iter().any(|p| p.kind() == "doh") {
-        sub_notes.push(
-            "DoH доступен при подборе IP; для текущих DNS-запросов нужна работающая служба".into(),
-        );
-    }
-    #[cfg(target_os = "macos")]
-    let rules = split_dns::prepare(
-        std::path::Path::new("/etc/resolver"),
-        &assemble_dns_rules_for(
-            &active_listen_ip_str,
-            &agent_rules,
-            &studio_subs,
-            &udp_fallback,
-            relay_ok,
-            true,
-        ),
-    )?;
-    #[cfg(windows)]
-    let (inventory, plan) = {
-        let rules = assemble_dns_rules_for(
-            &active_listen_ip_str,
-            &agent_rules,
-            &studio_subs,
-            &udp_fallback,
-            relay_ok,
-            false,
-        );
-        let inventory = nrpt::inventory()?;
-        let plan = inventory.plan(&rules);
-        let coverage = compatibility_coverage(&plan, &[], skip_primary);
-        // Reject a known uncovered Agent before replacing its working pins or
-        // removing an old owned NRPT rule during reconciliation.
-        compatibility::require_agent_pins(&coverage.agent_hosts, &ranked)?;
-        (inventory, plan)
-    };
-    progress(Stage(SetupStage::Saving));
-    #[cfg(not(windows))]
-    let hosts_write_blocked = {
-        crate::net::rank::apply_ranked(&ranked, skip_primary, policy)?;
-        false
-    };
-    #[cfg(windows)]
-    let deferred_hosts_error: Option<String> = {
-        crate::net::rank::save_ranked_without_hosts(&ranked, skip_primary, policy)?;
-        match crate::net::rank::apply_ranked_hosts(&ranked) {
-            Ok(()) => None,
-            Err(hosts_error) => {
-                let required_agents: Vec<&str> = NRPT_AGENT
+        let mut followed_rules = web_rules::SavedRules {
+            agent: agent_rules.clone(),
+            studio: studio_subs.clone(),
+            udp_fallback: udp_ips.clone(),
+            skip_primary,
+            via_relay: false,
+            switched_at_ms: None,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let agent_rules: Vec<_> = agent_rules
+            .iter()
+            .map(|(name, servers)| {
+                (
+                    name.clone(),
+                    servers.iter().map(String::as_str).collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        #[cfg(not(target_os = "linux"))]
+        let studio_subs: Vec<_> = studio_subs.iter().map(String::as_str).collect();
+        #[cfg(not(target_os = "linux"))]
+        let udp_fallback: Vec<_> = udp_ips.iter().map(String::as_str).collect();
+        for note in crate::net::rank::format_notes(&ranked) {
+            sub_notes.push(note);
+        }
+        let relay_ok = relay_error.is_none();
+        let browser_dns_confirmed = relay_ok && browser_missing.is_empty();
+        let relay_note = relay_error.unwrap_or_default();
+        if !browser_missing.is_empty() {
+            compatibility_notes.push(format!(
+                "Gemini/AI Studio: релей не вернул пригодный A-ответ для {}",
+                browser_missing.join(", ")
+            ));
+        }
+        if !relay_ok && udp_ips.is_empty() {
+            #[cfg(windows)]
+            compatibility_notes.push(format!(
+                "{relay_note}. Подключение Antigravity проверяется через hosts"
+            ));
+        }
+        if !relay_ok && pool.iter().any(|p| p.kind() == "doh") {
+            sub_notes.push(
+                "DoH доступен при подборе IP; для текущих DNS-запросов нужна работающая служба"
+                    .into(),
+            );
+        }
+        #[cfg(target_os = "macos")]
+        let rules = split_dns::prepare(
+            std::path::Path::new("/etc/resolver"),
+            &assemble_dns_rules_for(
+                &active_listen_ip_str,
+                &agent_rules,
+                &studio_subs,
+                &udp_fallback,
+                relay_ok,
+                true,
+            ),
+        )?;
+        #[cfg(windows)]
+        let (inventory, plan) = {
+            let rules = assemble_dns_rules_for(
+                &active_listen_ip_str,
+                &agent_rules,
+                &studio_subs,
+                &udp_fallback,
+                relay_ok,
+                false,
+            );
+            let inventory = nrpt::inventory()?;
+            let plan = inventory.plan(&rules);
+            let coverage = compatibility_coverage(&plan, &[], skip_primary);
+            // Reject a known uncovered Agent before replacing its working pins or
+            // removing an old owned NRPT rule during reconciliation.
+            compatibility::require_agent_pins(&coverage.agent_hosts, &ranked)?;
+            (inventory, plan)
+        };
+        progress(Stage(SetupStage::Saving));
+        #[cfg(not(windows))]
+        let (hosts_fallback, hosts_write_blocked) = {
+            crate::net::rank::apply_ranked(&ranked, skip_primary, policy)?;
+            hosts_modified = true;
+            (false, false)
+        };
+        #[cfg(windows)]
+        let deferred_hosts_error: Option<String> = {
+            crate::net::rank::save_ranked_without_hosts(&ranked, skip_primary, policy)?;
+            match crate::net::rank::apply_ranked_hosts(&ranked) {
+                Ok(()) => {
+                    hosts_modified = true;
+                    None
+                }
+                Err(hosts_error) => {
+                    let required_agents: Vec<&str> = NRPT_AGENT
+                        .iter()
+                        .copied()
+                        .filter(|host| !skip_primary || *host != PRIMARY_CLOUD_CODE)
+                        .collect();
+                    let access_denied = is_hosts_access_denied(&hosts_error);
+                    let no_stale_pins = relay_ok
+                        && access_denied
+                        && hosts::conflicting_entries(&required_agents)
+                            .is_ok_and(|conflicts| conflicts.is_empty());
+                    if no_stale_pins {
+                        Some(hosts_error)
+                    } else {
+                        return Err(hosts_error);
+                    }
+                }
+            }
+        };
+
+        // Keep verified agent addresses installed by apply_ranked. A VPN enabled
+        // later may intercept loopback DNS even while the relay remains healthy.
+
+        #[cfg(target_os = "windows")]
+        let (hosts_fallback, browser_dns_confirmed, hosts_write_blocked) = {
+            progress(Working("записываем настройки Windows"));
+            let plan = nrpt::apply_compatible_rules(&plan, NRPT_TAG, "Antigravity DNS")?;
+            nrpt_applied = true;
+            followed_rules.via_relay = relay_ok;
+            if let Err(error) = web_rules::save(&followed_rules) {
+                // Setup itself succeeded; only the switch on VPN changes is lost.
+                relay::log_event(&format!("Правила для смены VPN не сохранены: {error}"));
+            }
+            let latest_inventory = nrpt::inventory()?;
+            // Avoid blindly restoring system DoH when active local NRPT is enabled
+            // and no foreign/policy NRPT conflicts exist (#81).
+            let was_doh_disabled = crate::net::doh::is_doh_disabled();
+            match decide_windows_doh_action(
+                &[&initial_inventory, &inventory, &latest_inventory],
+                &plan,
+            ) {
+                WindowsDohAction::Disable => {
+                    crate::net::doh::disable_system_doh()?;
+                    if !was_doh_disabled {
+                        doh_disabled_this_run = true;
+                    }
+                }
+                WindowsDohAction::Restore => {
+                    if let Err(error) = crate::net::doh::restore_system_doh() {
+                        compatibility_notes.push(format!("Восстановление исходного DoH: {error}"));
+                    }
+                }
+                WindowsDohAction::Preserve => {
+                    compatibility_notes
+                        .push("Существующие правила DNS и настройки системного DoH сохранены".into());
+                }
+            }
+            let issues = match nrpt::ineffective_namespaces(&plan.rules) {
+                Ok(issues) => issues,
+                Err(error) => plan
+                    .rules
                     .iter()
-                    .copied()
-                    .filter(|host| !skip_primary || *host != PRIMARY_CLOUD_CODE)
-                    .collect();
-                let access_denied = is_hosts_access_denied(&hosts_error);
-                let no_stale_pins = relay_ok
-                    && access_denied
-                    && hosts::conflicting_entries(&required_agents)
-                        .is_ok_and(|conflicts| conflicts.is_empty());
-                if no_stale_pins {
-                    Some(hosts_error)
-                } else {
+                    .map(|(namespace, _)| nrpt::EffectiveIssue {
+                        namespace: namespace.clone(),
+                        reason: format!("проверка действующей политики недоступна: {error}"),
+                    })
+                    .collect(),
+            };
+            let coverage = compatibility_coverage(&plan, &issues, skip_primary);
+            let hosts_fallback = !coverage.agent_hosts.is_empty();
+            flush_dns_cache()?;
+            if hosts_fallback {
+                if let Some(hosts_error) = deferred_hosts_error {
                     return Err(hosts_error);
                 }
+                progress(Working("проверяем запасной список адресов"));
+                compatibility::verify_agent_pins(&coverage.agent_hosts, &ranked)?;
+                compatibility_notes.push(format!(
+                    "Antigravity: проверен резервный путь через hosts для {}",
+                    coverage.agent_hosts.join(", ")
+                ));
             }
-        }
-    };
+            let hosts_write_blocked = if let Some(hosts_error) = deferred_hosts_error {
+                relay::log_event(&format!(
+                    "Запись hosts пропущена (работает через NRPT и релей): {hosts_error}"
+                ));
+                compatibility_notes.push(
+                    "Файл hosts защищён от записи — обход настроен через системный DNS (NRPT)"
+                        .into(),
+                );
+                true
+            } else {
+                false
+            };
+            compatibility_notes.extend(coverage.notes);
+            (
+                hosts_fallback,
+                browser_dns_confirmed && coverage.browser_rules_effective,
+                hosts_write_blocked,
+            )
+        };
 
-    // Keep verified agent addresses installed by apply_ranked. A VPN enabled
-    // later may intercept loopback DNS even while the relay remains healthy.
-
-    #[cfg(target_os = "windows")]
-    let (browser_dns_confirmed, hosts_write_blocked) = {
-        progress(Working("записываем настройки Windows"));
-        let plan = nrpt::apply_compatible_rules(&plan, NRPT_TAG, "Antigravity DNS")?;
-        followed_rules.via_relay = relay_ok;
-        if let Err(error) = web_rules::save(&followed_rules) {
-            // Setup itself succeeded; only the switch on VPN changes is lost.
-            relay::log_event(&format!("Правила для смены VPN не сохранены: {error}"));
-        }
-        let latest_inventory = nrpt::inventory()?;
-        // Foreign split-DNS often relies on system DoH policy. Hosts provides
-        // the Agent fallback without changing those global settings.
-        if policy == RoutePolicy::System {
-            if let Err(error) = crate::net::doh::restore_system_doh() {
-                compatibility_notes.push(format!("Восстановление исходного DoH: {error}"));
-            }
-        } else if may_disable_system_doh(
-            &[&initial_inventory, &inventory, &latest_inventory],
-            &plan,
-        ) {
+        #[cfg(target_os = "macos")]
+        {
             crate::net::doh::disable_system_doh()?;
-        } else {
-            compatibility_notes
-                .push("Существующие правила DNS и настройки системного DoH сохранены".into());
+            split_dns::apply(std::path::Path::new("/etc/resolver"), &rules)?;
         }
-        let issues = match nrpt::ineffective_namespaces(&plan.rules) {
-            Ok(issues) => issues,
-            Err(error) => plan
-                .rules
-                .iter()
-                .map(|(namespace, _)| nrpt::EffectiveIssue {
-                    namespace: namespace.clone(),
-                    reason: format!("проверка действующей политики недоступна: {error}"),
-                })
-                .collect(),
-        };
-        let coverage = compatibility_coverage(&plan, &issues, skip_primary);
-        hosts_fallback = !coverage.agent_hosts.is_empty();
+        #[cfg(target_os = "linux")]
+        linux_dns::apply()?;
+        #[cfg(not(windows))]
         flush_dns_cache()?;
-        if hosts_fallback {
-            if let Some(hosts_error) = deferred_hosts_error {
-                return Err(hosts_error);
-            }
-            progress(Working("проверяем запасной список адресов"));
-            compatibility::verify_agent_pins(&coverage.agent_hosts, &ranked)?;
-            compatibility_notes.push(format!(
-                "Antigravity: проверен резервный путь через hosts для {}",
-                coverage.agent_hosts.join(", ")
-            ));
-        }
-        let hosts_write_blocked = if let Some(hosts_error) = deferred_hosts_error {
-            relay::log_event(&format!(
-                "Запись hosts пропущена (работает через NRPT и релей): {hosts_error}"
-            ));
-            compatibility_notes.push(
-                "Файл hosts защищён от записи — обход настроен через системный DNS (NRPT)".into(),
-            );
-            true
-        } else {
-            false
-        };
-        compatibility_notes.extend(coverage.notes);
-        (
-            browser_dns_confirmed && coverage.browser_rules_effective,
-            hosts_write_blocked,
-        )
-    };
 
-    #[cfg(target_os = "macos")]
-    {
-        crate::net::doh::disable_system_doh()?;
-        split_dns::apply(std::path::Path::new("/etc/resolver"), &rules)?;
+        Ok(ApplyOutcome {
+            sub_notes,
+            relay_ok,
+            hosts_fallback,
+            browser_dns_confirmed,
+            hosts_write_blocked,
+            relay_note,
+        })
+    })();
+
+    let ApplyOutcome {
+        sub_notes,
+        relay_ok,
+        hosts_fallback,
+        browser_dns_confirmed,
+        hosts_write_blocked,
+        relay_note,
+    } = relay_update::finish_staging(apply_phase, || {
+            let mut rollback_errors = Vec::new();
+            if hosts_modified {
+                let restore = match prev_hosts_owned.as_deref() {
+                    Some([]) => hosts::remove_entries(),
+                    Some(prev) => hosts::write_entries(prev),
+                    None => Ok(()),
+                };
+                if let Err(err) = restore {
+                    rollback_errors.push(format!("hosts: {err}"));
+                }
+            }
+            #[cfg(windows)]
+            if doh_disabled_this_run {
+                if let Err(err) = crate::net::doh::restore_system_doh() {
+                    rollback_errors.push(format!("DoH: {err}"));
+                }
+            }
+            #[cfg(windows)]
+            if nrpt_applied && !previously_healthy {
+                if let Err(err) = nrpt::native_remove_nrpt_rules() {
+                    rollback_errors.push(format!("NRPT: {err}"));
+                }
+            }
+            if let Some(pending) = update.take() {
+                if let Err(err) = pending.rollback() {
+                    rollback_errors.push(err);
+                }
+            }
+            let _ = flush_dns_cache();
+            let result = if rollback_errors.is_empty() {
+                Ok(())
+            } else {
+                Err(rollback_errors.join("; "))
+            };
+            crate::diagnostics::attempt::note_staging_rollback(result.is_ok());
+            result
+        })?;
+
+    // All steps (`hosts`, NRPT / split_dns / linux_dns, and `flush_dns_cache`) succeeded:
+    // commit the staged relay update now.
+    if let Some(pending) = update.take() {
+        pending.commit();
     }
-    #[cfg(not(windows))]
-    #[cfg(target_os = "linux")]
-    linux_dns::apply()?;
-    #[cfg(not(windows))]
-    flush_dns_cache()?;
 
     let browser_dns_confirmed = if browser_dns_confirmed {
         browser_web_reachable()
@@ -1291,6 +1482,10 @@ fn is_hosts_access_denied(error: &str) -> bool {
         || lower.contains("access is denied")
         || lower.contains("permission denied")
         || lower.contains("os error 5)")
+        || lower.contains("os error 32)")
+        || lower.contains("sharing violation")
+        || lower.contains("процесс не может получить доступ к файлу")
+        || lower.contains("being used by another process")
 }
 
 /// Synthetic loopback IP returned by a competing `ag_dns.exe` fork
@@ -1921,6 +2116,9 @@ fn remove_dns_configuration(restore_tcp: bool) -> Result<(), String> {
         }
         if crate::net::nrpt::get_nrpt_status_info().0 != 0 {
             errors.push("Не все правила NRPT удалены".into());
+        }
+        if let Err(e) = crate::net::nrpt::restore_foreign_nrpt_backup() {
+            errors.push(e);
         }
     }
     #[cfg(target_os = "macos")]
