@@ -1,9 +1,11 @@
 mod core;
 mod diagnostics;
+mod doctor;
 mod model_status;
 mod net;
 mod system;
 mod ui;
+mod update_check;
 
 fn print_help() {
     println!(
@@ -15,8 +17,8 @@ fn print_help() {
           dns           Настройка SmartDNS / NRPT обхода\n\
           tune          Оптимизация сетевого стека TCP (Window Auto-Tuning, 512KB)\n\
           diagnostics   DNS, проверка TLS/сертификата и HTTP (без входа в аккаунт)\n\
+          doctor        Автодиагностика и безопасный ремонт [--json | --fix]\n\
           report        Сохранить диагностику в JSON [необязательный каталог]\n\
-          speed         Показать режим прямого подключения\n\
           rollback      Отключить обход и восстановить сохранённые настройки\n\
           status        Отображение текущего статуса системы и выход\n\n\
         Опции:\n\
@@ -90,8 +92,8 @@ fn main() {
         command,
         "" | "status"
             | "diagnostics"
+            | "doctor"
             | "report"
-            | "speed"
             | "unlock"
             | "patch-files"
             | "dns"
@@ -104,7 +106,10 @@ fn main() {
         std::process::exit(2);
     }
     if args.len()
-        > if matches!(command, "patch-files" | "rollback" | "restore" | "report") {
+        > if matches!(
+            command,
+            "patch-files" | "rollback" | "restore" | "report" | "doctor"
+        ) {
             3
         } else {
             2
@@ -117,8 +122,19 @@ fn main() {
         ui::dashboard::print_dashboard();
         return;
     }
-    if command == "speed" {
-        std::process::exit(if ui::speed::run() { 0 } else { 1 });
+    if command == "doctor" {
+        let option = args.get(2).map(String::as_str);
+        let (json_output, apply_fixes) = match option {
+            None => (false, false),
+            Some("--json") => (true, false),
+            Some("--fix") => (false, true),
+            Some(other) => {
+                eprintln!("Неизвестная опция для doctor: {other}. Используйте --json или --fix");
+                std::process::exit(2);
+            }
+        };
+        let ok = ui::menu::handle_doctor(json_output, apply_fixes);
+        std::process::exit(if ok { 0 } else { 1 });
     }
     if command == "diagnostics" {
         let ok = ui::menu::handle_diagnostics();
@@ -138,7 +154,6 @@ fn main() {
         "unlock" => ui::menu::handle_unlock_all(),
         "patch-files" => ui::menu::handle_patch_files_only(),
         "dns" => ui::menu::handle_dns_only(),
-        "speed" => ui::speed::run(),
         "rollback" | "restore" => ui::menu::handle_rollback(),
         "tune" | "--tune" => match net::socket::tune_os_network_stack() {
             Ok(logs) => {

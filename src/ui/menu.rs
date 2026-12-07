@@ -1818,15 +1818,254 @@ struct LocalDiagnosticsSnapshot {
     relay_ok: bool,
     dns_health_ok: bool,
     matches_current: Option<bool>,
+    registered: Result<bool, String>,
     running: Result<bool, String>,
     foreign_owners: Vec<crate::system::process::UdpPortOwner>,
     foreign_127_65_71_1: bool,
     rules: usize,
     hosts_count: usize,
+    hosts_entries: Vec<(String, std::net::Ipv4Addr)>,
     egress: Option<crate::net::egress::Egress>,
     dead_proxies: Vec<String>,
+    dead_compat_safe: Vec<crate::net::compatibility::DeadLocalProxySummary>,
     zapret: crate::net::compatibility::ZapretDetection,
     dup_cli_warning: Option<String>,
+    config_dir_perms: serde_json::Value,
+    manual_paths: serde_json::Value,
+    update_status: serde_json::Value,
+    last_attempt: serde_json::Value,
+}
+
+fn conn_report_to_json(report: &crate::net::health::ConnReport) -> serde_json::Value {
+    let error_stage = report.error.as_deref().map(|err| {
+        if err.starts_with("DNS:") {
+            "dns"
+        } else if err.starts_with("TCP:") {
+            "tcp"
+        } else if err.starts_with("TLS") {
+            "tls_or_certificate"
+        } else if err.starts_with("HTTP") {
+            "http"
+        } else {
+            "transport"
+        }
+    });
+    serde_json::json!({
+        "host": report.host,
+        "resolved": report.resolved,
+        "connected": report.connected,
+        "latency_ms": report.latency_ms,
+        "used_ipv6": report.used_ipv6,
+        "looks_like_google": report.looks_like_google,
+        "http_status": report.http_status,
+        "status": if report.error.is_some() { "failed" } else { "transport_available" },
+        "error_stage": error_stage
+    })
+}
+
+fn build_live_doctor_snapshot(
+    reports: &[crate::net::health::ConnReport],
+    gemini: &crate::net::health::ConnReport,
+    aistudio: &crate::net::health::ConnReport,
+    local: &LocalDiagnosticsSnapshot,
+    observation: &crate::model_status::Observation,
+) -> serde_json::Value {
+    let foreign_dns = !local.foreign_owners.is_empty() || local.foreign_127_65_71_1;
+    let service_status = if foreign_dns {
+        "port_53_conflict"
+    } else if local.matches_current == Some(false) {
+        "running_binary_mismatch"
+    } else if local.relay_ok && local.dns_health_ok {
+        "running"
+    } else if local.relay_ok && !local.dns_health_ok {
+        "degraded_ports"
+    } else if matches!(local.running, Ok(true)) {
+        "running_not_responding"
+    } else if matches!(local.registered, Ok(true)) {
+        "registered_not_running"
+    } else {
+        "not_installed"
+    };
+    let owner_labels: Vec<String> = local
+        .foreign_owners
+        .iter()
+        .map(crate::system::process::UdpPortOwner::safe_label)
+        .collect();
+    let owned_hosts: Vec<serde_json::Value> = local
+        .hosts_entries
+        .iter()
+        .map(|(h, ip)| serde_json::json!({"host": h, "ip": ip.to_string()}))
+        .collect();
+    let mut checks = serde_json::Map::new();
+    checks.insert(
+        "service".into(),
+        serde_json::json!({
+            "status": service_status,
+            "registered": local.registered.as_ref().ok().copied(),
+            "process_detected": local.running.as_ref().ok().copied(),
+            "installed_matches_current": local.matches_current,
+            "dns_port_responding": local.dns_health_ok,
+            "health_port_responding": local.relay_ok,
+            "foreign_dns_on_port_53": foreign_dns,
+            "foreign_127_65_71_1_detected": local.foreign_127_65_71_1,
+            "foreign_ag_dns_detected": local.foreign_owners.iter().any(|o| o.is_foreign_ag_dns),
+            "port_53_owners": owner_labels,
+            "relay_listen_ip": local.listen_ip.to_string(),
+        }),
+    );
+    checks.insert(
+        "model_observation".into(),
+        serde_json::to_value(observation).unwrap_or(serde_json::Value::Null),
+    );
+    checks.insert(
+        "proxy_environment".into(),
+        serde_json::json!({
+            "status": "ok",
+            "dead_local_proxy_detected": !local.dead_proxies.is_empty(),
+            "dead_local_proxies": local.dead_compat_safe,
+            "cloud_code_url": if daily_mode_active() {
+                serde_json::json!({"kind": "daily"})
+            } else {
+                serde_json::Value::Null
+            },
+        }),
+    );
+    checks.insert(
+        "zapret".into(),
+        serde_json::to_value(local.zapret).unwrap_or(serde_json::Value::Null),
+    );
+    checks.insert(
+        "config_dir_permissions".into(),
+        local.config_dir_perms.clone(),
+    );
+    checks.insert("manual_paths".into(), local.manual_paths.clone());
+    checks.insert("update_status".into(), local.update_status.clone());
+    for report in reports.iter().chain([gemini, aistudio]) {
+        checks.insert(
+            format!("connection:{}", report.host),
+            conn_report_to_json(report),
+        );
+    }
+    serde_json::json!({
+        "schema_version": 1,
+        "bypass_version": env!("CARGO_PKG_VERSION"),
+        "os": std::env::consts::OS,
+        "architecture": std::env::consts::ARCH,
+        "hosts": {"status": "ok", "owned_entries": owned_hosts},
+        "last_attempt": local.last_attempt.clone(),
+        "checks": serde_json::Value::Object(checks),
+    })
+}
+
+fn prompt_doctor_repairs(diagnosis: &crate::doctor::DoctorReport) {
+    let guided = diagnosis.guided_fixes();
+    for action in &guided {
+        if let Ok(outcome) = crate::doctor::apply_fix(action) {
+            println!(
+                "\n  {} {}",
+                mark(Tone::Warn),
+                style::bold(&outcome.summary_ru)
+            );
+            for detail in &outcome.details {
+                println!("    {} {detail}", style::BULLET);
+            }
+        }
+    }
+    let mutating = diagnosis.mutating_fixes();
+    if mutating.is_empty() {
+        return;
+    }
+    println!(
+        "\n  {}",
+        style::bold(&paint(
+            Tone::Accent,
+            "Доступны безопасные автоисправления (с резервной копией):"
+        ))
+    );
+    for (idx, action) in mutating.iter().enumerate() {
+        println!("    {}. {}", idx + 1, action.preview_ru());
+    }
+    println!();
+    style::menu_item("1", "Применить указанные исправления", Tone::Ok);
+    style::menu_item("0", "Пропустить — ничего не менять", Tone::Plain);
+    println!();
+    if choose(&["1", "0"]) == "1" {
+        for action in &mutating {
+            match crate::doctor::apply_fix(action) {
+                Ok(outcome) => {
+                    let tone = if outcome.applied { Tone::Ok } else { Tone::Warn };
+                    println!("  {} {}", mark(tone), outcome.summary_ru);
+                    for detail in &outcome.details {
+                        println!("    {} {detail}", style::BULLET);
+                    }
+                    if let Some(backup) = &outcome.backup_path {
+                        println!(
+                            "    {} Резервная копия: {}",
+                            paint(Tone::Muted, "Бэкап:"),
+                            display_path(backup)
+                        );
+                    }
+                }
+                Err(error) => {
+                    operation_error("Не удалось выполнить автоисправление", &error);
+                }
+            }
+        }
+    }
+}
+
+pub fn handle_doctor(json_output: bool, apply_fixes: bool) -> bool {
+    if json_output {
+        let (_, report) = crate::doctor::collect_and_analyze();
+        match serde_json::to_string_pretty(&report) {
+            Ok(text) => {
+                println!("{text}");
+                return true;
+            }
+            Err(error) => {
+                eprintln!("Не удалось сформировать JSON-отчёт Auto-Doctor: {error}");
+                return false;
+            }
+        }
+    }
+    banner();
+    style::screen_title("AUTO-DOCTOR — ДИАГНОСТИКА И РЕМОНТ");
+    let (_, report) = {
+        let progress = Progress::new();
+        progress.working("Собираем и анализируем диагностику системы");
+        crate::doctor::collect_and_analyze()
+    };
+    crate::doctor::render_report(&report);
+    crate::doctor::print_issue_summary_header(&report);
+    if apply_fixes {
+        println!(
+            "\n  {}",
+            style::bold(&paint(
+                Tone::Accent,
+                "Применение безопасных автоисправлений (--fix):"
+            ))
+        );
+        return crate::doctor::run_explicit_fixes(&report);
+    }
+    for guided in report.guided_fixes() {
+        if let Ok(outcome) = crate::doctor::apply_fix(&guided) {
+            println!(
+                "\n  {} {}",
+                mark(Tone::Warn),
+                style::bold(&outcome.summary_ru)
+            );
+            for detail in &outcome.details {
+                println!("    {} {detail}", style::BULLET);
+            }
+        }
+    }
+    if report.has_mutating_fixes() {
+        println!(
+            "\n  {} Для применения безопасных автоисправлений (с бэкапом) запустите: antigravity-bypass-russia doctor --fix",
+            paint(Tone::Accent, "Подсказка:")
+        );
+    }
+    report.healthy
 }
 
 pub fn handle_diagnostics() -> bool {
@@ -1841,6 +2080,7 @@ pub fn handle_diagnostics() -> bool {
     let local_job = std::thread::spawn(|| {
         let listen_ip = crate::net::relay::listen_ipv4();
         let relay_ok = crate::net::relay_ready_on(listen_ip, std::time::Duration::from_millis(250));
+        let registered = crate::system::service::registered_state();
         let running = crate::system::service::running_state();
         let matches_current = if matches!(running, Ok(true)) || relay_ok {
             crate::system::service::installed_matches_current()
@@ -1881,31 +2121,45 @@ pub fn handle_diagnostics() -> bool {
             false
         };
         let (rules, _, _) = crate::net::nrpt::get_nrpt_status_info();
-        let hosts_count = crate::net::hosts::owned_entries()
-            .ok()
-            .map_or(0, |entries| entries.len());
+        let hosts_entries = crate::net::hosts::owned_entries().unwrap_or_default();
+        let hosts_count = hosts_entries.len();
         let egress = crate::net::egress::detect();
         let dead_compat = crate::net::compatibility::detect_dead_local_proxies();
+        let dead_compat_safe: Vec<_> = dead_compat
+            .iter()
+            .map(crate::net::compatibility::DeadLocalProxy::safe_summary)
+            .collect();
         let dead_platform = crate::diagnostics::dead_local_proxies();
         let dead_proxies = merge_dead_proxy_descriptions(&dead_compat, &dead_platform);
         let zapret = crate::net::compatibility::detect_zapret();
         let dup_cli_warning = crate::core::patcher::duplicate_cli_warning(
             &find_installation_targets(&find_installations()),
         );
+        let config_dir_perms = crate::diagnostics::config_dir_permissions_summary();
+        let manual_paths = crate::diagnostics::manual_paths_summary();
+        let update_status = crate::diagnostics::update_status_summary();
+        let last_attempt = crate::diagnostics::last_attempt_summary();
         LocalDiagnosticsSnapshot {
             listen_ip,
             relay_ok,
             dns_health_ok,
             matches_current,
+            registered,
             running,
             foreign_owners,
             foreign_127_65_71_1,
             rules,
             hosts_count,
+            hosts_entries,
             egress,
             dead_proxies,
+            dead_compat_safe,
             zapret,
             dup_cli_warning,
+            config_dir_perms,
+            manual_paths,
+            update_status,
+            last_attempt,
         }
     });
     let reports = {
@@ -2030,15 +2284,22 @@ pub fn handle_diagnostics() -> bool {
             relay_ok: false,
             dns_health_ok: false,
             matches_current: None,
+            registered: Err("ошибка проверки".into()),
             running: Err("ошибка проверки".into()),
             foreign_owners: Vec::new(),
             foreign_127_65_71_1: false,
             rules: 0,
             hosts_count: 0,
+            hosts_entries: Vec::new(),
             egress: None,
             dead_proxies: Vec::new(),
+            dead_compat_safe: Vec::new(),
             zapret: crate::net::compatibility::ZapretDetection::default(),
             dup_cli_warning: None,
+            config_dir_perms: serde_json::json!({"status": "ok"}),
+            manual_paths: serde_json::json!({"status": "ok", "count": 0, "self_binary_saved": false}),
+            update_status: serde_json::json!({"status": "not_checked"}),
+            last_attempt: serde_json::json!({"status": "not_found"}),
         });
     let bypass_configured = local.rules > 0 || local.hosts_count > 0;
     let owner_labels: Vec<String> = local
@@ -2225,6 +2486,21 @@ pub fn handle_diagnostics() -> bool {
         local.dns_health_ok,
         local.zapret.detected()
     ));
+    let doctor_snapshot = build_live_doctor_snapshot(
+        &reports,
+        &gemini_report,
+        &aistudio_report,
+        &local,
+        &observation,
+    );
+    let diagnosis = crate::doctor::analyze(&doctor_snapshot);
+    crate::doctor::render_compact(&diagnosis);
+    if crate::system::env::args().len() <= 1
+        && (diagnosis.has_mutating_fixes() || !diagnosis.guided_fixes().is_empty())
+    {
+        prompt_doctor_repairs(&diagnosis);
+    }
+
     let ok = diagnostics_overall_ok(
         agent_ok,
         relay_failed,
@@ -2239,6 +2515,26 @@ pub fn handle_diagnostics() -> bool {
 }
 
 pub fn handle_save_diagnostics(directory: Option<&std::path::Path>) -> bool {
+    if let Some(path) = directory {
+        if !path.is_dir() {
+            eprintln!("  Не удалось сохранить диагностику: Каталог для отчёта не существует");
+            return false;
+        }
+    }
+    let interactive = directory.is_none() && crate::system::env::args().len() <= 1;
+    if interactive {
+        if let Some(update) = crate::update_check::available_update() {
+            println!(
+                "\n  {} {}",
+                mark(Tone::Warn),
+                paint(Tone::Warn, &crate::update_check::format_notice(&update))
+            );
+            println!(
+                "    Обновите утилиту до v{} перед отправкой нового Issue — возможно, проблема уже исправлена.",
+                update.latest_version
+            );
+        }
+    }
     let obs = crate::model_status::snapshot_for_diagnostics();
     if let Some(warning) = report_stop_warning(obs.state) {
         println!();
@@ -2251,7 +2547,7 @@ pub fn handle_save_diagnostics(directory: Option<&std::path::Path>) -> bool {
         println!(
             "    Если проблема связана только с этим сообщением, создавать Issue не требуется."
         );
-        if directory.is_none() && crate::system::env::args().len() <= 1 {
+        if interactive {
             println!();
             style::menu_item("1", "Всё равно сохранить отчёт диагностики", Tone::Plain);
             style::menu_item("0", "Отмена — вернуться в меню", Tone::Ok);
@@ -2263,10 +2559,18 @@ pub fn handle_save_diagnostics(directory: Option<&std::path::Path>) -> bool {
     }
     println!("\n  Собираем диагностику подключения и приложения…");
     println!("  Отчёт сохраняется локально; тексты переписок и токены не включаются.");
-    let ok = match crate::diagnostics::save(directory) {
+    let (raw, diagnosis) = crate::doctor::collect_and_analyze();
+    let ok = match crate::doctor::save_report(directory, &raw) {
         Ok(path) => {
             println!("\n  Диагностика сохранена:\n  {}", display_path(&path));
+            crate::doctor::print_issue_summary_header(&diagnosis);
+            crate::doctor::render_compact(&diagnosis);
             println!("\n  Файл можно приложить к Issue.");
+            if interactive
+                && (diagnosis.has_mutating_fixes() || !diagnosis.guided_fixes().is_empty())
+            {
+                prompt_doctor_repairs(&diagnosis);
+            }
             true
         }
         Err(error) => {
@@ -2443,16 +2747,24 @@ mod diagnostics_ui_tests {
 }
 
 pub fn run_app() {
+    crate::update_check::start_background_check();
     loop {
         clear_screen();
         banner();
         print_dashboard();
+        if let Some(update) = crate::update_check::available_update() {
+            println!(
+                "  {} {}\n",
+                mark(Tone::Warn),
+                paint(Tone::Warn, &crate::update_check::format_notice(&update))
+            );
+        }
 
         style::menu_item("1", "Включить обход", Tone::Ok);
         style::menu_item("2", "Настроить только файлы приложения", Tone::Plain);
         style::menu_item("3", "Настроить только подключение", Tone::Plain);
         style::menu_item("4", "Пути к Antigravity", Tone::Plain);
-        style::menu_item("5", "Проверить подключение", Tone::Accent);
+        style::menu_item("5", "Проверить подключение (Auto-Doctor)", Tone::Accent);
         style::menu_item("6", "Отключить обход", Tone::Error);
         style::menu_item("7", "Сохранить диагностику", Tone::Plain);
         println!();

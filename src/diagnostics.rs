@@ -638,6 +638,12 @@ pub fn collect() -> Value {
             "zapret".into(),
             Box::new(|| serde_json::to_value(net::compatibility::detect_zapret()).unwrap()),
         ),
+        (
+            "config_dir_permissions".into(),
+            Box::new(config_dir_permissions_summary),
+        ),
+        ("manual_paths".into(), Box::new(manual_paths_summary)),
+        ("update_status".into(), Box::new(update_status_summary)),
     ];
     for host in net::provider::NRPT_AGENT
         .iter()
@@ -776,19 +782,156 @@ pub(crate) fn daily_endpoint_configured() -> bool {
     platform::daily_endpoint_configured()
 }
 
-pub fn save(directory: Option<&Path>) -> Result<PathBuf, String> {
-    let directory = if let Some(path) = directory {
-        // A supplied destination must exist; do not silently create a mistyped tree.
-        path.to_path_buf()
-    } else {
-        net::config::ensure_directory()?;
-        net::config::directory()
-    };
-    if !directory.is_dir() {
-        return Err("Каталог для отчёта не существует".into());
+pub(crate) fn last_attempt_summary() -> Value {
+    attempt::snapshot()
+}
+
+pub(crate) fn config_dir_permissions_summary() -> Value {
+    let dir = net::config::directory();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let expected_uid = system::user_context::home()
+            .ok()
+            .and_then(|home| fs::metadata(home).ok())
+            .map(|meta| meta.uid())
+            .filter(|uid| *uid != 0);
+        if expected_uid.is_some() {
+            for candidate in [dir.parent(), Some(dir.as_path())].into_iter().flatten() {
+                if let Ok(meta) = fs::metadata(candidate) {
+                    if meta.uid() == 0 {
+                        return json!({"status": "root_owned"});
+                    }
+                }
+            }
+        }
     }
-    let directory = fs::canonicalize(directory).map_err(|e| e.to_string())?;
-    write_report(&directory, &collect())
+    if dir.exists() {
+        if let Err(err) = fs::read_dir(&dir) {
+            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                return json!({"status": "unwritable"});
+            }
+        }
+    }
+    json!({"status": "ok"})
+}
+
+fn manual_paths_summary_from(settings_path: &Path) -> Value {
+    let bytes = match read_limited(settings_path, MAX_TEXT) {
+        Ok(bytes) => bytes,
+        Err("not_found") => {
+            return json!({"status": "ok", "count": 0, "self_binary_saved": false});
+        }
+        Err(reason) => return unavailable(reason),
+    };
+    let Ok(paths) = serde_json::from_slice::<Vec<PathBuf>>(&bytes) else {
+        return unavailable("invalid_json");
+    };
+    let self_binary_saved = paths
+        .iter()
+        .any(|path| crate::core::install_paths::is_self_binary(path));
+    json!({
+        "status": "ok",
+        "count": paths.len(),
+        "self_binary_saved": self_binary_saved
+    })
+}
+
+pub(crate) fn manual_paths_summary() -> Value {
+    manual_paths_summary_from(&net::config::directory().join("manual-installations.json"))
+}
+
+pub(crate) fn update_status_summary() -> Value {
+    match crate::update_check::cached_update_info() {
+        Some(info) => json!({
+            "status": "ok",
+            "latest_version": info.latest_version,
+            "update_available": info.update_available
+        }),
+        None => unavailable("not_checked"),
+    }
+}
+
+fn is_system_working_dir(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let lower = system::env::display_path(path).to_ascii_lowercase();
+        let win_dir = std::env::var("SystemRoot")
+            .unwrap_or_else(|_| r"C:\Windows".into())
+            .to_ascii_lowercase();
+        lower == win_dir || lower.starts_with(&format!("{win_dir}\\"))
+    }
+    #[cfg(not(windows))]
+    {
+        path == Path::new("/")
+            || path.starts_with("/usr")
+            || path.starts_with("/etc")
+            || path.starts_with("/var")
+    }
+}
+
+fn user_desktop_directory() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let home = system::env::expand_env_vars("%USERPROFILE%");
+    #[cfg(not(windows))]
+    let home = system::env::expand_env_vars("~");
+    if !home.is_absolute() {
+        return None;
+    }
+    let home_text = home.to_string_lossy();
+    if home_text == "~" || home_text.starts_with("~/") || home_text.contains("%USERPROFILE%") {
+        return None;
+    }
+    let desktop = home.join("Desktop");
+    desktop.is_dir().then_some(desktop)
+}
+
+fn save_to_default_directories(candidates: &[PathBuf], report: &Value) -> Result<PathBuf, String> {
+    let mut last_error = None;
+    for candidate in candidates {
+        if !candidate.is_dir() {
+            continue;
+        }
+        let dir = match fs::canonicalize(candidate) {
+            Ok(dir) => dir,
+            Err(err) => {
+                last_error = Some(err.to_string());
+                continue;
+            }
+        };
+        match write_report(&dir, report) {
+            Ok(path) => return Ok(path),
+            Err(err) => last_error = Some(err),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| "Не найден доступный каталог для сохранения отчёта".into()))
+}
+
+pub fn save_with_report(directory: Option<&Path>, report: &Value) -> Result<PathBuf, String> {
+    if let Some(path) = directory {
+        // A supplied destination must exist; do not silently create a mistyped tree.
+        if !path.is_dir() {
+            return Err("Каталог для отчёта не существует".into());
+        }
+        let directory = fs::canonicalize(path).map_err(|e| e.to_string())?;
+        return write_report(&directory, report);
+    }
+    let mut candidates = Vec::new();
+    if let Some(desktop) = user_desktop_directory() {
+        candidates.push(desktop);
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if cwd.is_dir() && !is_system_working_dir(&cwd) && !candidates.contains(&cwd) {
+            candidates.push(cwd);
+        }
+    }
+    if net::config::ensure_directory().is_ok() {
+        let cfg_dir = net::config::directory();
+        if !candidates.contains(&cfg_dir) {
+            candidates.push(cfg_dir);
+        }
+    }
+    save_to_default_directories(&candidates, report)
 }
 
 #[cfg(test)]
@@ -1157,5 +1300,39 @@ mod tests {
         assert_eq!(exported["dead_proxy"]["loopback_port"], 8585);
         assert_eq!(exported["dead_proxy"]["product"], "Antigravity");
         assert_eq!(exported["zapret"]["winws_running"], true);
+    }
+
+    #[test]
+    fn manual_paths_summary_detects_self_binary_without_leaking_paths_and_default_save_falls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("manual-installations.json");
+        assert_eq!(
+            manual_paths_summary_from(&settings),
+            json!({"status": "ok", "count": 0, "self_binary_saved": false})
+        );
+
+        let fake_self = dir.path().join("SECRET_USER").join("antigravity-bypass-windows.exe");
+        let fake_ide = dir.path().join("SECRET_USER").join("Antigravity IDE");
+        fs::write(
+            &settings,
+            serde_json::to_vec(&vec![&fake_self, &fake_ide]).unwrap(),
+        )
+        .unwrap();
+        let summary = manual_paths_summary_from(&settings);
+        assert!(!summary.to_string().contains("SECRET_USER"));
+        assert_eq!(summary["count"], 2);
+        assert_eq!(summary["self_binary_saved"], true);
+
+        // save_to_default_directories skips missing desktop candidate and falls back cleanly.
+        let missing_desktop = dir.path().join("no-such-desktop");
+        let fallback_cwd = dir.path().join("fallback");
+        fs::create_dir_all(&fallback_cwd).unwrap();
+        let saved = save_to_default_directories(
+            &[missing_desktop, fallback_cwd.clone()],
+            &json!({"ok": true}),
+        )
+        .unwrap();
+        assert!(saved.starts_with(fs::canonicalize(&fallback_cwd).unwrap()));
+        assert!(saved.is_file());
     }
 }

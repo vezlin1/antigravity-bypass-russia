@@ -22,6 +22,14 @@ pub struct UdpProvider {
     pub addresses: Vec<std::net::Ipv4Addr>,
 }
 
+fn default_check_updates() -> bool {
+    true
+}
+
+fn is_default_check_updates(value: &bool) -> bool {
+    *value
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -35,6 +43,11 @@ pub struct Config {
     pub provider_order: Vec<String>,
     pub watch_region_errors: bool,
     pub log_roots: Vec<PathBuf>,
+    #[serde(
+        default = "default_check_updates",
+        skip_serializing_if = "is_default_check_updates"
+    )]
+    pub check_updates: bool,
 }
 
 impl Default for Config {
@@ -68,6 +81,7 @@ impl Default for Config {
             provider_order: vec![],
             watch_region_errors: true,
             log_roots: user_log_roots(),
+            check_updates: true,
         }
     }
 }
@@ -801,5 +815,22 @@ mod tests {
         c = Config::default();
         c.log_roots = vec!["relative".into()];
         assert!(validate(&c).is_err());
+    }
+
+    #[test]
+    fn check_updates_defaults_to_true_and_supports_explicit_opt_out() {
+        let defaults = Config::default();
+        assert!(defaults.check_updates);
+        // Default `true` is omitted during serialization to preserve v2.5.0 schema compatibility.
+        let serialized = serde_json::to_value(&defaults).unwrap();
+        assert!(serialized.get("check_updates").is_none());
+
+        let parsed_missing: Config = serde_json::from_str(r"{}").unwrap();
+        assert!(parsed_missing.check_updates);
+
+        let parsed_disabled: Config = serde_json::from_str(r#"{"check_updates": false}"#).unwrap();
+        assert!(!parsed_disabled.check_updates);
+        let serialized_disabled = serde_json::to_value(&parsed_disabled).unwrap();
+        assert_eq!(serialized_disabled["check_updates"], false);
     }
 }
