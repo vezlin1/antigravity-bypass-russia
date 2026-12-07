@@ -278,6 +278,7 @@ pub fn has_foreign_nrpt_backup() -> bool {
     foreign_nrpt_backup_path().is_file()
 }
 
+#[cfg(windows)]
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct SavedRegistryValue {
     name: String,
@@ -285,6 +286,7 @@ struct SavedRegistryValue {
     data: Vec<u8>,
 }
 
+#[cfg(windows)]
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct SavedForeignRule {
     id: String,
@@ -292,6 +294,7 @@ struct SavedForeignRule {
     values: Vec<SavedRegistryValue>,
 }
 
+#[cfg(windows)]
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct ForeignNrptBackup {
     schema: u32,

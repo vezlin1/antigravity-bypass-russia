@@ -128,6 +128,10 @@ impl FixAction {
     }
 
     pub fn requires_admin(&self) -> bool {
+        #[cfg(unix)]
+        if matches!(self, Self::RepairLogDirPermissions) {
+            return true;
+        }
         matches!(
             self,
             Self::RefreshServiceRegistration
@@ -155,7 +159,7 @@ impl FixAction {
             Self::RepairLogDirPermissions => {
                 let dir = config::directory();
                 format!(
-                    "Восстановить владельца и права каталога журналов {}",
+                    "Восстановить владельца и права каталога журналов {}{admin_note}",
                     system::env::display_path(&dir)
                 )
             }
@@ -1622,6 +1626,13 @@ pub fn apply_fix(action: &FixAction) -> Result<FixOutcome, String> {
             })
         }
         FixAction::RepairLogDirPermissions => {
+            #[cfg(unix)]
+            if !system::privilege::is_admin() {
+                return Err(
+                    "Для восстановления владельца root-каталога журналов требуются права администратора (запустите с sudo)."
+                        .into(),
+                );
+            }
             config::ensure_directory()?;
             let dir = config::directory();
             let mut repaired_files = 0usize;
@@ -2302,6 +2313,10 @@ mod tests {
             .unwrap();
         assert_eq!(perm.zone, Zone::BypassBroken);
         assert_eq!(perm.fix, Some(FixAction::RepairLogDirPermissions));
+        assert_eq!(
+            FixAction::RepairLogDirPermissions.requires_admin(),
+            cfg!(unix)
+        );
         // Primary cloudcode-pa failure when daily is active & healthy must NOT produce false error.
         assert!(!report
             .findings
