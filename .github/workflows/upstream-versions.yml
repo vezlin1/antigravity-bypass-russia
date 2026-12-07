@@ -7,15 +7,129 @@ on:
 
 permissions:
   contents: read
+  issues: write
 
 jobs:
   upstream-versions:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
+
       - name: Compare published versions with pinned fixtures
-        run: python tests/verify_upstream_versions.py
+        id: check
+        run: |
+          mkdir -p .ci
+          set +e
+          python tests/verify_upstream_versions.py --json-out .ci/upstream-versions-report.json
+          status=$?
+          set -e
+          echo "exit_code=${status}" >> "$GITHUB_OUTPUT"
+
+      - name: Open or update upstream-update issue on scheduled drift
+        if: github.event_name == 'schedule' && steps.check.outputs.exit_code != '0'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const reportPath = '.ci/upstream-versions-report.json';
+            if (!fs.existsSync(reportPath)) {
+              core.info('No upstream report file found; skipping issue update.');
+              return;
+            }
+            const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+            if (!report.has_changes) {
+              core.info('Upstream check failed due to transient fetch errors only (no confirmed drift); skipping issue.');
+              return;
+            }
+
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const label = 'upstream-update';
+            const marker = '<!-- antigravity-upstream-versions-monitor -->';
+
+            try {
+              await github.rest.issues.createLabel({
+                owner,
+                repo,
+                name: label,
+                color: 'fbca04',
+                description: 'Upstream Google Antigravity App/IDE/CLI/Extension version drift detected',
+              });
+            } catch (err) {
+              if (err.status !== 422) {
+                core.info(`createLabel(${label}) skipped: ${err.message}`);
+              }
+            }
+
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            const checkedDate = new Date().toISOString().slice(0, 10);
+            const changedList = Array.isArray(report.changed) ? report.changed : [];
+            const fullText = String(report.report || '').trim();
+            const safeFence = fullText.replace(/```/g, '``\u200b`');
+            const title = 'Upstream Google Antigravity version update detected';
+            const body = [
+              marker,
+              '## Upstream Google Antigravity version drift detected',
+              '',
+              `Last checked: **${checkedDate}** ([workflow run](${runUrl}))`,
+              '',
+              '### Changed products',
+              ...changedList.map((line) => `- \`${String(line).replace(/`/g, "'")}\``),
+              '',
+              '### Full comparison report',
+              '```text',
+              safeFence,
+              '```',
+              '',
+              '### Next steps',
+              '1. Inspect the new upstream App/IDE/CLI/Extension artifacts against the patcher.',
+              '2. Update `tests/upstream-versions.json` (`current` / `previous`) once verified.',
+              '3. Close this issue when `upstream-versions.yml` returns green.',
+            ].join('\n');
+
+            const existingIssues = await github.paginate(github.rest.issues.listForRepo, {
+              owner,
+              repo,
+              state: 'open',
+              labels: label,
+              per_page: 100,
+            });
+            const existing =
+              existingIssues.find(
+                (issue) => !issue.pull_request && String(issue.body || '').includes(marker)
+              ) || existingIssues.find((issue) => !issue.pull_request);
+
+            if (existing) {
+              await github.rest.issues.update({
+                owner,
+                repo,
+                issue_number: existing.number,
+                title,
+                body,
+              });
+              core.info(`Updated existing upstream-update issue #${existing.number}.`);
+            } else {
+              const { data: created } = await github.rest.issues.create({
+                owner,
+                repo,
+                title,
+                body,
+                labels: [label],
+              });
+              core.info(`Opened upstream-update issue #${created.number}.`);
+            }
+
+      - name: Fail job when upstream check reported drift or errors
+        if: steps.check.outputs.exit_code != '0'
+        env:
+          CHECK_EXIT_CODE: ${{ steps.check.outputs.exit_code }}
+        run: |
+          echo "Upstream version check exited with code ${CHECK_EXIT_CODE}"
+          exit "${CHECK_EXIT_CODE}"

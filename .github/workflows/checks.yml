@@ -218,13 +218,13 @@ jobs:
     name: Linux namespaces
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Linux packages
-        run: bash .github/scripts/apt-ensure.sh lsof iproute2 openssl
+        run: bash .github/scripts/apt-ensure.sh lsof iproute2 openssl systemd-resolved dbus-daemon
       - name: Wait for the Linux CLI
         run: python3 .github/scripts/ci.py wait-artifact cli-x86_64-unknown-linux-gnu "Rust - x86_64-unknown-linux-gnu" .ci/bin
         env:
@@ -232,7 +232,31 @@ jobs:
       - name: Linux setup and rollback in isolated namespaces
         run: |
           chmod +x .ci/bin/antigravity-bypass-russia
-          sudo python3 tests/verify_linux_runtime.py .ci/bin/antigravity-bypass-russia
+          resolved_bin=$(command -v systemd-resolved || true)
+          if [ -z "$resolved_bin" ]; then
+            for candidate in /usr/lib/systemd/systemd-resolved /lib/systemd/systemd-resolved; do
+              if [ -x "$candidate" ]; then
+                resolved_bin="$candidate"
+                break
+              fi
+            done
+          fi
+          dbus_bin=$(command -v dbus-daemon || true)
+          if [ -z "$dbus_bin" ] && [ -x /usr/bin/dbus-daemon ]; then
+            dbus_bin=/usr/bin/dbus-daemon
+          fi
+          if [ -z "$resolved_bin" ] || [ ! -x "$resolved_bin" ]; then
+            echo "ERROR: systemd-resolved binary not found" >&2
+            exit 1
+          fi
+          if [ -z "$dbus_bin" ] || [ ! -x "$dbus_bin" ]; then
+            echo "ERROR: dbus-daemon binary not found" >&2
+            exit 1
+          fi
+          echo "Using resolved=$resolved_bin dbus=$dbus_bin"
+          sudo python3 tests/verify_linux_runtime.py .ci/bin/antigravity-bypass-russia \
+            --resolved-binary "$resolved_bin" \
+            --dbus-daemon "$dbus_bin"
 
   aarch64:
     name: Build - aarch64-unknown-linux-gnu
