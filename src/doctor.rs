@@ -950,7 +950,7 @@ pub fn analyze(report: &Value) -> DoctorReport {
                 severity: sev,
                 title_ru: format!("DNS-провайдер вернул PASSTHROUGH (прямой IP Google) для {list}"),
                 explanation_ru: "Умный DNS не подменил домен и отдал прямой адрес Google — возможна утечка региона.".into(),
-                action_hint_ru: "Обновите утилиту до последней версии и повторите пункт [1] (актуальная версия блокирует PASSTHROUGH и переключает на резервный daily).".into(),
+                action_hint_ru: "Повторите пункт [1] или смените DNS-провайдера в network.json.".into(),
                 fix: None,
             });
         }
@@ -962,28 +962,45 @@ pub fn analyze(report: &Value) -> DoctorReport {
         .into_iter()
         .flatten()
         .any(|ev| ev["kind"].as_str() == Some("region_refusal"));
-    let region_blocked = model_state == "region_blocked"
+    let has_actual_refusal = model_state == "region_blocked"
         || last_failure_state == Some("region_blocked")
-        || recent_region_refusal
-        || !ru_relay_hits.is_empty();
-    if region_blocked {
-        let relay_note = if !ru_relay_hits.is_empty() {
-            let ips = ru_relay_hits.iter().cloned().collect::<Vec<_>>().join(", ");
-            format!(" Выбран российский/геоблокированный релей ({ips}).")
-        } else {
-            String::new()
-        };
+        || recent_region_refusal;
+    if has_actual_refusal || !ru_relay_hits.is_empty() {
+        let ips = ru_relay_hits.iter().cloned().collect::<Vec<_>>().join(", ");
         let rotate_fix = (bypass_active && service_status == "running")
             .then_some(FixAction::RotateActiveRelay);
+        let (severity, title_ru, explanation_ru) = if has_actual_refusal {
+            let relay_note = if ips.is_empty() {
+                String::new()
+            } else {
+                format!(" Выбран российский/геоблокированный релей ({ips}).")
+            };
+            (
+                Severity::Critical,
+                "Региональный отказ Google API (HTTP 400 FAILED_PRECONDITION)".to_owned(),
+                format!("Google отклонил запрос по геолокации выходного узла.{relay_note}"),
+            )
+        } else {
+            (
+                Severity::Warning,
+                format!("В маршруте выбран проблемный/российский релей ({ips})"),
+                format!(
+                    "Выбран выходной узел ({ips}), по которому Google часто возвращает HTTP 400 FAILED_PRECONDITION (фактического отказа в последних логах пока не зафиксировано)."
+                ),
+            )
+        };
+        let action_hint_ru = if rotate_fix.is_some() {
+            "Попробуйте переключить активный релей (Auto-Doctor --fix) или отключите VPN и повторите пункт [1]."
+        } else {
+            "Обновите службу или повторите пункт [1] для смены релея (при наличии VPN временно отключите его)."
+        };
         push_unique(&mut findings, Finding {
             id: "geo_blocked_relay_or_region_refusal".into(),
             zone: Zone::BypassBroken,
-            severity: Severity::Critical,
-            title_ru: "Региональный отказ Google API (HTTP 400 FAILED_PRECONDITION)".into(),
-            explanation_ru: format!(
-                "Google отклонил запрос по геолокации выходного узла.{relay_note}"
-            ),
-            action_hint_ru: "Попробуйте переключить активный релей (Auto-Doctor --fix) или отключите VPN и повторите пункт [1].".into(),
+            severity,
+            title_ru,
+            explanation_ru,
+            action_hint_ru: action_hint_ru.into(),
             fix: rotate_fix,
         });
     }
