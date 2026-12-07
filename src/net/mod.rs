@@ -934,10 +934,32 @@ fn apply_dns_rules_with(
                     };
                     return Err(summary.ui_conflict_message());
                 }
-                return Err(format!(
+                #[cfg(target_os = "macos")]
+                let message = {
+                    let mut msg = format!(
+                        "DNS-релей не подтвердил готовность за {}с",
+                        RELAY_READY_TIMEOUT.as_secs()
+                    );
+                    if let Some(tail) = crate::system::service::read_stderr_tail(6) {
+                        let compact = tail
+                            .lines()
+                            .map(str::trim)
+                            .filter(|line| !line.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" | ");
+                        if !compact.is_empty() {
+                            relay::log_event(&format!("macOS LaunchDaemon stderr: {compact}"));
+                            msg.push_str(&format!(" (stderr: {compact})"));
+                        }
+                    }
+                    msg
+                };
+                #[cfg(not(target_os = "macos"))]
+                let message = format!(
                     "DNS-релей не подтвердил готовность за {}с",
                     RELAY_READY_TIMEOUT.as_secs()
-                ));
+                );
+                return Err(message);
             }
             // Probe HEALTH_NAME on primary DNS port 53 to distinguish WFP/firewall
             // blocking ag_dns:53 from upstream DoH resolution failure (#76).

@@ -526,6 +526,16 @@ fn patch_targets(
     steps: &Steps,
     mut attempt: Option<&mut AttemptRecorder>,
 ) -> FileSetupOutcome {
+    #[cfg(target_os = "macos")]
+    for target in &targets {
+        if let Err(error) = crate::system::macos_app::check_unapproved_quarantine(&target.path) {
+            if let Some(recorder) = attempt.as_deref_mut() {
+                recorder.record_error("quarantine", &error, Some(target.kind), Some(&target.path));
+            }
+            print_problem(2, "Antigravity ещё не одобрен в macOS", &error, None);
+            return FileSetupOutcome::Stopped;
+        }
+    }
     let paths: Vec<_> = targets.iter().map(|target| target.path.clone()).collect();
     if !ensure_application_closed(&paths, "настроить файлы", attempt.as_deref_mut()) {
         return FileSetupOutcome::Stopped;
@@ -690,7 +700,12 @@ fn show_result(ok: bool) {
 fn network_result(setup: &NetworkSetup, summary: &mut Summary) -> SetupStatus {
     crate::net::relay::log_event(&setup.message);
     if setup.system_routes {
+        #[cfg(windows)]
         crate::net::relay::log_event("Используются системные маршруты Windows");
+        #[cfg(target_os = "macos")]
+        crate::net::relay::log_event("Используются системные маршруты macOS");
+        #[cfg(not(any(windows, target_os = "macos")))]
+        crate::net::relay::log_event("Используются системные маршруты ОС");
     }
     if !setup.local_relay_running && !setup.hosts_fallback {
         summary.notes.push(
@@ -1644,16 +1659,6 @@ enum ConnVerdict {
     Error,
 }
 
-fn is_fake_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
-            a == 198 && (b == 18 || b == 19)
-        }
-        std::net::IpAddr::V6(_) => false,
-    }
-}
-
 fn report_connected_ip(report: &crate::net::health::ConnReport) -> Option<std::net::IpAddr> {
     report
         .connected
@@ -1669,12 +1674,12 @@ fn report_connected_ip(report: &crate::net::health::ConnReport) -> Option<std::n
 }
 
 fn report_uses_fake_ip(report: &crate::net::health::ConnReport) -> bool {
-    report_connected_ip(report).is_some_and(is_fake_ip)
+    report_connected_ip(report).is_some_and(crate::net::egress::is_fake_ip)
         || report
             .resolved
             .iter()
             .filter_map(|s| s.parse::<std::net::IpAddr>().ok())
-            .any(is_fake_ip)
+            .any(crate::net::egress::is_fake_ip)
 }
 
 fn classify_conn_report(
@@ -1826,6 +1831,8 @@ struct LocalDiagnosticsSnapshot {
     hosts_count: usize,
     hosts_entries: Vec<(String, std::net::Ipv4Addr)>,
     egress: Option<crate::net::egress::Egress>,
+    fake_ip_active: bool,
+    dead_foreign_nrpt: Vec<crate::net::nrpt::ForeignRuleHealth>,
     dead_proxies: Vec<String>,
     dead_compat_safe: Vec<crate::net::compatibility::DeadLocalProxySummary>,
     zapret: crate::net::compatibility::ZapretDetection,
@@ -1940,6 +1947,17 @@ fn build_live_doctor_snapshot(
     );
     checks.insert("manual_paths".into(), local.manual_paths.clone());
     checks.insert("update_status".into(), local.update_status.clone());
+    checks.insert(
+        "egress".into(),
+        crate::diagnostics::egress_summary_from(local.egress.as_ref(), local.fake_ip_active),
+    );
+    checks.insert(
+        "dead_foreign_nrpt".into(),
+        crate::diagnostics::dead_foreign_nrpt_summary_from(
+            &local.dead_foreign_nrpt,
+            crate::net::nrpt::has_foreign_nrpt_backup(),
+        ),
+    );
     for report in reports.iter().chain([gemini, aistudio]) {
         checks.insert(
             format!("connection:{}", report.host),
@@ -2124,6 +2142,8 @@ pub fn handle_diagnostics() -> bool {
         let hosts_entries = crate::net::hosts::owned_entries().unwrap_or_default();
         let hosts_count = hosts_entries.len();
         let egress = crate::net::egress::detect();
+        let fake_ip_active = egress.as_ref().is_some_and(|e| e.fake_ip_active);
+        let dead_foreign_nrpt = crate::net::nrpt::detect_dead_foreign_nrpt().unwrap_or_default();
         let dead_compat = crate::net::compatibility::detect_dead_local_proxies();
         let dead_compat_safe: Vec<_> = dead_compat
             .iter()
@@ -2152,6 +2172,8 @@ pub fn handle_diagnostics() -> bool {
             hosts_count,
             hosts_entries,
             egress,
+            fake_ip_active,
+            dead_foreign_nrpt,
             dead_proxies,
             dead_compat_safe,
             zapret,
@@ -2292,6 +2314,8 @@ pub fn handle_diagnostics() -> bool {
             hosts_count: 0,
             hosts_entries: Vec::new(),
             egress: None,
+            fake_ip_active: false,
+            dead_foreign_nrpt: Vec::new(),
             dead_proxies: Vec::new(),
             dead_compat_safe: Vec::new(),
             zapret: crate::net::compatibility::ZapretDetection::default(),
@@ -2408,6 +2432,31 @@ pub fn handle_diagnostics() -> bool {
         );
     } else {
         println!("  {} VPN: не обнаружен", mark(Tone::Muted));
+    }
+
+    if local.fake_ip_active {
+        println!(
+            "  {} Обнаружен Fake-IP (198.18.0.0/15) — TUN VPN перехватывает системный DNS.",
+            mark(Tone::Warn)
+        );
+    }
+
+    if !local.dead_foreign_nrpt.is_empty() {
+        let servers: Vec<String> = local
+            .dead_foreign_nrpt
+            .iter()
+            .flat_map(|h| h.dead_servers.iter().cloned())
+            .collect();
+        println!(
+            "  {} Обнаружены нерабочие сторонние правила NRPT ({} шт., DNS: {}) — Auto-Doctor ниже может безопасно отключить их с резервной копией.",
+            mark(Tone::Warn),
+            local.dead_foreign_nrpt.len(),
+            if servers.is_empty() {
+                "нет ответа".to_owned()
+            } else {
+                servers.join(", ")
+            }
+        );
     }
 
     if local.zapret.detected() {
@@ -2629,10 +2678,16 @@ mod diagnostics_ui_tests {
                 ip: Some("198.18.0.42".into())
             }
         );
-        assert!(is_fake_ip("198.18.0.1".parse().unwrap()));
-        assert!(is_fake_ip("198.19.255.254".parse().unwrap()));
-        assert!(!is_fake_ip("198.17.0.1".parse().unwrap()));
-        assert!(!is_fake_ip("198.20.0.1".parse().unwrap()));
+        assert!(crate::net::egress::is_fake_ip("198.18.0.1".parse().unwrap()));
+        assert!(crate::net::egress::is_fake_ip(
+            "198.19.255.254".parse().unwrap()
+        ));
+        assert!(!crate::net::egress::is_fake_ip(
+            "198.17.0.1".parse().unwrap()
+        ));
+        assert!(!crate::net::egress::is_fake_ip(
+            "198.20.0.1".parse().unwrap()
+        ));
 
         // IPv6 must warn.
         let ipv6 = ConnReport {

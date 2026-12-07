@@ -1218,6 +1218,8 @@ fn patch_target_locked(target: &FoundTarget) -> Result<PatchOutcome, String> {
     if legacy_x64_error.is_some() || partial_cli {
         ensure_file_closed(&target.path)?;
         #[cfg(target_os = "macos")]
+        crate::system::macos_app::check_unapproved_quarantine(&target.path)?;
+        #[cfg(target_os = "macos")]
         crate::system::macos_app::check_write_access(&target.path)?;
         if journal::has_record(&target.path) {
             let original = journal::verified_original(&target.path, &before)?
@@ -1261,6 +1263,8 @@ fn patch_target_locked(target: &FoundTarget) -> Result<PatchOutcome, String> {
         return unchanged_outcome(p.existing, target, &before);
     }
     ensure_file_closed(&target.path)?;
+    #[cfg(target_os = "macos")]
+    crate::system::macos_app::check_unapproved_quarantine(&target.path)?;
     #[cfg(target_os = "macos")]
     crate::system::macos_app::check_write_access(&target.path)?;
     let after = prepare_for_write(&target.path, p.data.into_owned(), target.kind)?;

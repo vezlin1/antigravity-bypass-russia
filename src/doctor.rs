@@ -106,6 +106,13 @@ pub enum FixAction {
     CleanGoogleIpsFromHosts,
     /// #70 / #91: Clean dead local loopback proxies (WinINET / env registry / IDE `settings.json`) with backup.
     CleanDeadLocalProxies,
+    /// #81: Back up and temporarily disable dead local foreign NRPT rules (auto-restored on `[6]` rollback).
+    DisableDeadForeignNrpt {
+        count: usize,
+        dead_servers: Vec<String>,
+    },
+    /// #7: Rotate active pinned relays to the next healthy candidate in `proxy_rank.conf`.
+    RotateActiveRelay,
     /// #92 / #98: Guided instruction ONLY — NEVER kills foreign processes automatically.
     GuideForeignPort53 {
         owners: Vec<String>,
@@ -123,7 +130,10 @@ impl FixAction {
     pub fn requires_admin(&self) -> bool {
         matches!(
             self,
-            Self::RefreshServiceRegistration | Self::CleanGoogleIpsFromHosts
+            Self::RefreshServiceRegistration
+                | Self::CleanGoogleIpsFromHosts
+                | Self::DisableDeadForeignNrpt { .. }
+                | Self::RotateActiveRelay
         )
     }
 
@@ -165,6 +175,24 @@ impl FixAction {
             }
             Self::CleanDeadLocalProxies => {
                 "Отключить/удалить неработающие локальные прокси (WinINET / переменные / settings.json) с резервной копией dead-proxy-backup-*.json".into()
+            }
+            Self::DisableDeadForeignNrpt {
+                count,
+                dead_servers,
+            } => {
+                let servers = if dead_servers.is_empty() {
+                    "неотвечающие DNS".to_owned()
+                } else {
+                    dead_servers.join(", ")
+                };
+                format!(
+                    "Временно отключить нерабочие сторонние правила NRPT ({count} шт., DNS: {servers}) с сохранением полной резервной копии в foreign-nrpt-backup.json (автоматически восстановятся при откате [6]){admin_note}"
+                )
+            }
+            Self::RotateActiveRelay => {
+                format!(
+                    "Переключить активные закреплённые релеи Antigravity на следующие рабочие кандидаты из proxy_rank.conf и обновить hosts{admin_note}"
+                )
             }
             Self::GuideForeignPort53 {
                 owners,
@@ -314,16 +342,6 @@ fn is_self_binary_file_name(name: &str) -> bool {
             lower.as_str(),
             "ag-bypass" | "ag-bypass.exe" | "ag_dns" | "ag_dns.exe"
         )
-}
-
-fn is_fake_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
-            a == 198 && (b == 18 || b == 19)
-        }
-        IpAddr::V6(_) => false,
-    }
 }
 
 fn is_known_ru_relay(ip: &str) -> bool {
@@ -688,6 +706,26 @@ pub fn analyze(report: &Value) -> DoctorReport {
     }
 
     // 8. #81 — Foreign NRPT / split-DNS rules overriding Google domains with external DNS
+    let dead_nrpt_count = checks["dead_foreign_nrpt"]["count"]
+        .as_u64()
+        .unwrap_or(0) as usize;
+    let mut dead_nrpt_servers: BTreeSet<String> = BTreeSet::new();
+    if let Some(arr) = checks["dead_foreign_nrpt"]["rules"].as_array() {
+        for rule in arr {
+            if let Some(servers) = rule["dead_servers"].as_array() {
+                for server in servers {
+                    if let Some(ip) = server.as_str() {
+                        dead_nrpt_servers.insert(ip.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    let dead_nrpt_fix = (dead_nrpt_count > 0).then(|| FixAction::DisableDeadForeignNrpt {
+        count: dead_nrpt_count,
+        dead_servers: dead_nrpt_servers.iter().take(4).cloned().collect(),
+    });
+
     let mut foreign_dns_servers: BTreeSet<String> = BTreeSet::new();
     for rule in &effective_dns_rules {
         let Some(ns) = rule["namespace"].as_str() else {
@@ -716,21 +754,32 @@ pub fn analyze(report: &Value) -> DoctorReport {
             }
         }
     }
-    if !foreign_dns_servers.is_empty() {
-        let list = foreign_dns_servers
-            .iter()
-            .take(4)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ");
+    if !foreign_dns_servers.is_empty() || dead_nrpt_count > 0 {
+        let mut combined_servers = foreign_dns_servers;
+        combined_servers.extend(dead_nrpt_servers);
+        let list = if combined_servers.is_empty() {
+            "неотвечающие DNS-серверы".to_owned()
+        } else {
+            combined_servers
+                .iter()
+                .take(4)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let hint = if dead_nrpt_fix.is_some() {
+            "Отключите нерабочие сторонние правила NRPT через Auto-Doctor (--fix, с сохранением резервной копии для автоматического отката [6]) и повторите пункт [1]."
+        } else {
+            "Проверьте и удалите устаревшие правила NRPT / сторонний SmartDNS (PowerShell: Get-DnsClientNrptRule), затем повторите пункт [1]."
+        };
         push_unique(&mut findings, Finding {
             id: "foreign_nrpt_or_dns_override".into(),
             zone: Zone::UserEnvironment,
             severity: Severity::Critical,
             title_ru: format!("Домены Google перекрыты сторонними правилами DNS/NRPT ({list})"),
             explanation_ru: "В системе активны сторонние правила NRPT/split-DNS для доменов Google, перенаправляющие запросы мимо нашего локального релея.".into(),
-            action_hint_ru: "Проверьте и удалите устаревшие правила NRPT / сторонний SmartDNS (PowerShell: Get-DnsClientNrptRule), затем повторите пункт [1].".into(),
-            fix: None,
+            action_hint_ru: hint.into(),
+            fix: dead_nrpt_fix,
         });
     }
 
@@ -790,7 +839,7 @@ pub fn analyze(report: &Value) -> DoctorReport {
                 leaked_web_hosts.push(format!("{host}{ip_text}"));
             }
         }
-        if ips.iter().copied().any(is_fake_ip) {
+        if ips.iter().copied().any(net::egress::is_fake_ip) {
             fake_ip_hosts.push(host.to_owned());
         }
         if conn["used_ipv6"].as_bool() == Some(true) {
@@ -920,6 +969,8 @@ pub fn analyze(report: &Value) -> DoctorReport {
         } else {
             String::new()
         };
+        let rotate_fix = (bypass_active && service_status == "running")
+            .then_some(FixAction::RotateActiveRelay);
         push_unique(&mut findings, Finding {
             id: "geo_blocked_relay_or_region_refusal".into(),
             zone: Zone::BypassBroken,
@@ -928,20 +979,25 @@ pub fn analyze(report: &Value) -> DoctorReport {
             explanation_ru: format!(
                 "Google отклонил запрос по геолокации выходного узла.{relay_note}"
             ),
-            action_hint_ru: "Обновите утилиту до актуальной версии (исключающей российские релеи и выполняющей гео-пробу), отключите VPN и повторите пункт [1].".into(),
-            fix: None,
+            action_hint_ru: "Попробуйте переключить активный релей (Auto-Doctor --fix) или отключите VPN и повторите пункт [1].".into(),
+            fix: rotate_fix,
         });
     }
 
     // 12. #69 / #75 / #96 / #21 — TUN VPN Fake-IP, IPv6 leak, zapret TLS conflict
-    if !fake_ip_hosts.is_empty() {
+    let egress_fake_ip = checks["egress"]["fake_ip_active"].as_bool() == Some(true);
+    if !fake_ip_hosts.is_empty() || egress_fake_ip {
+        let target_text = if fake_ip_hosts.is_empty() {
+            "интерфейс/маршрут VPN".to_owned()
+        } else {
+            fake_ip_hosts.join(", ")
+        };
         push_unique(&mut findings, Finding {
             id: "tun_vpn_fake_ip".into(),
             zone: Zone::UserEnvironment,
             severity: Severity::Warning,
             title_ru: format!(
-                "Обнаружен перехват TUN VPN (Fake-IP 198.18.0.0/15): {}",
-                fake_ip_hosts.join(", ")
+                "Обнаружен перехват TUN VPN (Fake-IP 198.18.0.0/15): {target_text}"
             ),
             explanation_ru: "Активный TUN-интерфейс VPN (Clash/Mihomo/Throne/Amnezia) подменяет DNS на диапазон 198.18.0.0/15.".into(),
             action_hint_ru: "Если VPN зарубежный — используйте режим только патча файлов (пункт [2]); иначе временно отключите TUN VPN и повторите пункт [1].".into(),
@@ -1252,6 +1308,11 @@ pub fn analyze(report: &Value) -> DoctorReport {
         && !failed_agent_hosts.is_empty()
         && !findings.iter().any(|f| f.severity == Severity::Critical)
     {
+        let fix = if service_status == "running" {
+            FixAction::RotateActiveRelay
+        } else {
+            FixAction::RefreshServiceRegistration
+        };
         push_unique(&mut findings, Finding {
             id: "agent_connection_failed".into(),
             zone: Zone::BypassBroken,
@@ -1261,8 +1322,8 @@ pub fn analyze(report: &Value) -> DoctorReport {
                 failed_agent_hosts.join(", ")
             ),
             explanation_ru: "Транспортная проверка до серверов Antigravity завершилась ошибкой при включённом обходе.".into(),
-            action_hint_ru: "Проверьте интернет, отключите VPN и повторите пункт [1] для переподбора маршрута.".into(),
-            fix: Some(FixAction::RefreshServiceRegistration),
+            action_hint_ru: "Переключите активный релей через Auto-Doctor (--fix) или повторите пункт [1] для переподбора маршрута.".into(),
+            fix: Some(fix),
         });
     }
 
@@ -1666,6 +1727,73 @@ pub fn apply_fix(action: &FixAction) -> Result<FixOutcome, String> {
                 summary_ru: summary,
                 details,
                 backup_path: result.backup_path,
+            })
+        }
+        FixAction::DisableDeadForeignNrpt { .. } => {
+            if !system::privilege::is_admin() {
+                return Err(
+                    "Для временного отключения нерабочих сторонних правил NRPT требуются права администратора.".into(),
+                );
+            }
+            let disabled = net::nrpt::backup_and_disable_dead_foreign_nrpt()?;
+            let backup_path = net::nrpt::has_foreign_nrpt_backup()
+                .then(net::nrpt::foreign_nrpt_backup_path);
+            let details: Vec<String> = disabled
+                .iter()
+                .map(|r| {
+                    let label = if r.display_name.trim().is_empty() {
+                        r.id.as_str()
+                    } else {
+                        r.display_name.as_str()
+                    };
+                    format!("{label}: {} -> {}", r.namespaces.join(", "), r.nameservers.join(", "))
+                })
+                .collect();
+            let summary = if disabled.is_empty() {
+                "Нерабочих сторонних правил NRPT больше не обнаружено".into()
+            } else {
+                format!(
+                    "Временно отключено нерабочих сторонних правил NRPT: {} (восстановятся при откате [6])",
+                    disabled.len()
+                )
+            };
+            Ok(FixOutcome {
+                action: action.clone(),
+                applied: !disabled.is_empty(),
+                summary_ru: summary,
+                details,
+                backup_path,
+            })
+        }
+        FixAction::RotateActiveRelay => {
+            if !system::privilege::is_admin() {
+                return Err(
+                    "Для переключения активных релеев и обновления hosts требуются права администратора (или sudo).".into(),
+                );
+            }
+            let report = net::relay::rotate_active_relay()?;
+            let mut details: Vec<String> = report
+                .rotated
+                .iter()
+                .map(|r| format!("{}: {} -> {}", r.host, r.previous, r.current))
+                .collect();
+            for (host, ip) in &report.unchanged {
+                details.push(format!("{host}: без изменений ({ip})"));
+            }
+            let summary = if report.rotated.is_empty() {
+                "Других рабочих кандидатов релея не найдено; выполните пункт [1] для полного переподбора".into()
+            } else {
+                format!(
+                    "Переключены активные релеи для {} доменов Antigravity",
+                    report.rotated.len()
+                )
+            };
+            Ok(FixOutcome {
+                action: action.clone(),
+                applied: !report.rotated.is_empty(),
+                summary_ru: summary,
+                details,
+                backup_path: None,
             })
         }
         FixAction::GuideForeignPort53 {
@@ -2207,5 +2335,60 @@ mod tests {
         assert!(changed);
         assert_eq!(fs::read(hosts_backup.unwrap()).unwrap(), hosts_content);
         assert_eq!(fs::read(&hosts_file).unwrap(), b"127.0.0.1 localhost\n");
+    }
+
+    #[test]
+    fn fixture_14_dead_foreign_nrpt_and_egress_fake_ip_wire_wave2_signals() {
+        let mut raw = healthy_baseline();
+        raw["checks"]["dead_foreign_nrpt"] = json!({
+            "status": "ok",
+            "count": 1,
+            "backup_present": false,
+            "rules": [{
+                "dead_servers": ["111.88.96.50"],
+                "overlapping_namespaces": [".googleapis.com"],
+                "is_dead": true
+            }]
+        });
+        raw["checks"]["egress"] = json!({
+            "status": "ok",
+            "vpn_active": true,
+            "fake_ip_active": true
+        });
+
+        let report = analyze(&raw);
+        assert!(!report.healthy);
+        let nrpt = report
+            .findings
+            .iter()
+            .find(|f| f.id == "foreign_nrpt_or_dns_override")
+            .unwrap();
+        assert_eq!(nrpt.zone, Zone::UserEnvironment);
+        assert!(matches!(
+            &nrpt.fix,
+            Some(FixAction::DisableDeadForeignNrpt { count: 1, dead_servers })
+            if dead_servers == &vec!["111.88.96.50".to_owned()]
+        ));
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.id == "tun_vpn_fake_ip" && f.zone == Zone::UserEnvironment));
+    }
+
+    #[test]
+    fn fixture_15_agent_transport_failure_on_running_service_offers_relay_rotation() {
+        let mut raw = healthy_baseline();
+        raw["checks"]["connection:daily-cloudcode-pa.googleapis.com"]["status"] = json!("failed");
+        raw["checks"]["connection:daily-cloudcode-pa.googleapis.com"]["error_stage"] = json!("tls_or_certificate");
+
+        let report = analyze(&raw);
+        assert!(!report.healthy);
+        let f = report
+            .findings
+            .iter()
+            .find(|f| f.id == "agent_connection_failed")
+            .unwrap();
+        assert_eq!(f.zone, Zone::BypassBroken);
+        assert_eq!(f.fix, Some(FixAction::RotateActiveRelay));
     }
 }

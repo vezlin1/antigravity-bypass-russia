@@ -135,7 +135,6 @@ fn read_quarantine_xattr(path: &Path) -> Result<Option<Vec<u8>>, String> {
 /// (`com.apple.quarantine` without bit `0x0040`, e.g. `0181`). Never removes or
 /// modifies extended attributes.
 #[cfg(target_os = "macos")]
-#[allow(dead_code)]
 pub fn check_unapproved_quarantine(app_path: &Path) -> Result<(), String> {
     check_unapproved_quarantine_with(app_path, read_quarantine_xattr)
 }

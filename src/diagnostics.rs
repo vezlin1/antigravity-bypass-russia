@@ -644,6 +644,11 @@ pub fn collect() -> Value {
         ),
         ("manual_paths".into(), Box::new(manual_paths_summary)),
         ("update_status".into(), Box::new(update_status_summary)),
+        ("egress".into(), Box::new(egress_summary)),
+        (
+            "dead_foreign_nrpt".into(),
+            Box::new(dead_foreign_nrpt_summary),
+        ),
     ];
     for host in net::provider::NRPT_AGENT
         .iter()
@@ -849,6 +854,83 @@ pub(crate) fn update_status_summary() -> Value {
             "update_available": info.update_available
         }),
         None => unavailable("not_checked"),
+    }
+}
+
+pub(crate) fn egress_summary_from(
+    egress: Option<&net::egress::Egress>,
+    fake_ip_active: bool,
+) -> Value {
+    json!({
+        "status": if egress.is_some() { "ok" } else { "unavailable" },
+        "vpn_active": egress.is_some_and(|e| e.vpn_active),
+        "fake_ip_active": fake_ip_active || egress.is_some_and(|e| e.fake_ip_active),
+    })
+}
+
+fn egress_summary() -> Value {
+    let egress = net::egress::detect();
+    let fake_ip_active = egress.as_ref().is_some_and(|e| e.fake_ip_active);
+    egress_summary_from(egress.as_ref(), fake_ip_active)
+}
+
+fn allowlisted_nrpt_namespace(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed == "." {
+        return Some(".".into());
+    }
+    let name = trimmed.trim_start_matches('.').to_ascii_lowercase();
+    if net::provider::nrpt_domains().iter().any(|h| {
+        let host = h.trim_start_matches('.');
+        host == name || host.ends_with(&format!(".{name}"))
+    }) {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Strictly privacy-safe summary of dead foreign NRPT rules overlapping our AI domains.
+/// Never exports raw rule display names, GUIDs, or non-Google namespaces.
+pub(crate) fn dead_foreign_nrpt_summary_from(
+    dead: &[net::nrpt::ForeignRuleHealth],
+    backup_present: bool,
+) -> Value {
+    let rules: Vec<Value> = dead
+        .iter()
+        .filter(|health| health.is_dead)
+        .take(16)
+        .map(|health| {
+            let dead_servers: Vec<IpAddr> = health
+                .dead_servers
+                .iter()
+                .filter_map(|s| s.parse::<IpAddr>().ok())
+                .collect();
+            let namespaces: Vec<String> = health
+                .overlapping_namespaces
+                .iter()
+                .filter_map(|ns| allowlisted_nrpt_namespace(ns))
+                .take(16)
+                .collect();
+            json!({
+                "dead_servers": dead_servers,
+                "overlapping_namespaces": namespaces,
+                "is_dead": health.is_dead,
+            })
+        })
+        .collect();
+    json!({
+        "status": "ok",
+        "count": rules.len(),
+        "backup_present": backup_present,
+        "rules": rules,
+    })
+}
+
+fn dead_foreign_nrpt_summary() -> Value {
+    match net::nrpt::detect_dead_foreign_nrpt() {
+        Ok(dead) => dead_foreign_nrpt_summary_from(&dead, net::nrpt::has_foreign_nrpt_backup()),
+        Err(_) => unavailable("query_failed"),
     }
 }
 
@@ -1334,5 +1416,30 @@ mod tests {
         .unwrap();
         assert!(saved.starts_with(fs::canonicalize(&fallback_cwd).unwrap()));
         assert!(saved.is_file());
+    }
+
+    #[test]
+    fn dead_foreign_nrpt_summary_strips_display_names_ids_and_private_namespaces() {
+        let dead = vec![net::nrpt::ForeignRuleHealth {
+            rule: net::nrpt::ForeignRule {
+                id: "SECRET_GUID_1234".into(),
+                namespaces: vec![".googleapis.com".into(), ".SECRET.corp".into()],
+                nameservers: vec!["111.88.96.50".into(), "SECRET_HOST".into()],
+                display_name: "SECRET_CORP_VPN".into(),
+            },
+            overlapping_namespaces: vec![".googleapis.com".into(), ".SECRET.corp".into()],
+            alive_servers: Vec::new(),
+            dead_servers: vec!["111.88.96.50".into(), "not-an-ip-SECRET".into()],
+            is_dead: true,
+        }];
+        let summary = dead_foreign_nrpt_summary_from(&dead, false);
+        let text = summary.to_string();
+        assert!(!text.contains("SECRET"), "leaked secret in {text}");
+        assert_eq!(summary["count"], 1);
+        assert_eq!(summary["rules"][0]["dead_servers"], json!(["111.88.96.50"]));
+        assert_eq!(
+            summary["rules"][0]["overlapping_namespaces"],
+            json!([".googleapis.com"])
+        );
     }
 }
