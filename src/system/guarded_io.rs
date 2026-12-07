@@ -154,6 +154,63 @@ fn restore_claim(path: &Path, captured: &Path, file: &fs::File) -> Result<(), St
     }
 }
 
+#[cfg(unix)]
+fn is_ignorable_dir_sync_error(error: &std::io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::InvalidInput
+            | std::io::ErrorKind::Unsupported
+            | std::io::ErrorKind::PermissionDenied
+    ) {
+        return true;
+    }
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EINVAL | libc::EROFS | libc::EOPNOTSUPP | libc::ENOSYS | libc::EBADF)
+    )
+}
+
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(dir)
+    {
+        Ok(file) => file,
+        Err(error) if is_ignorable_dir_sync_error(&error) => return Ok(()),
+        Err(error) => {
+            return Err(format!("Синхронизация каталога {}: {error}", dir.display()));
+        }
+    };
+    match file.sync_all() {
+        Ok(()) => Ok(()),
+        Err(error) if is_ignorable_dir_sync_error(&error) => Ok(()),
+        Err(error) => Err(format!("Синхронизация каталога {}: {error}", dir.display())),
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+/// Fsync the parent directory of `path` on Unix so renames, hard links, and
+/// transaction markers survive power loss or kernel crash.
+fn sync_parent_dir(path: &Path) -> Result<(), String> {
+    sync_dir(parent(path))
+}
+
+#[cfg(any(unix, test))]
+fn should_cleanup_unix_capture(
+    nlink: u64,
+    holders: Result<&[String], &str>,
+    content_matches: bool,
+) -> bool {
+    nlink == 1 && holders.is_ok_and(|list| list.is_empty()) && content_matches
+}
+
 fn mark_finished(directory: &Path, status: &[u8]) -> Result<(), String> {
     let marker = directory.join("COMMITTED");
     #[cfg(target_os = "macos")]
@@ -162,7 +219,8 @@ fn mark_finished(directory: &Path, status: &[u8]) -> Result<(), String> {
     let marker = fs::File::create(marker);
     let mut marker = marker.map_err(|e| e.to_string())?;
     marker.write_all(status).map_err(|e| e.to_string())?;
-    marker.sync_all().map_err(|e| e.to_string())
+    marker.sync_all().map_err(|e| e.to_string())?;
+    sync_dir(directory)
 }
 
 fn file_marker(path: &Path) -> &OsStr {
@@ -263,7 +321,9 @@ fn recover_from(
             super::macos_app::check_write_access(&captured)?;
         }
         match fs::hard_link(&captured, path) {
-            Ok(()) => (),
+            Ok(()) => {
+                sync_parent_dir(path)?;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
             Err(e) => {
                 return Err(format!(
@@ -349,6 +409,7 @@ fn replace_with(
             replacement
                 .persist_noclobber(path)
                 .map_err(|e| format!("Файл появился или запись недоступна: {}", e.error))?;
+            sync_parent_dir(path)?;
         }
         return Ok(());
     };
@@ -375,6 +436,8 @@ fn replace_with(
             "Не переместить файл для безопасной записи: {error}"
         ));
     }
+    sync_dir(&dir)?;
+    sync_parent_dir(path)?;
     // Leave the transaction durable even on panic/process exit.
     hook(Stage::Claimed);
     let result: Result<(), String> = (|| {
@@ -399,6 +462,7 @@ fn replace_with(
                     e.error
                 )
             })?;
+            sync_parent_dir(path)?;
         } else if fs::symlink_metadata(path).is_ok() {
             return Err("Файл обновлён во время удаления; новая версия сохранена".into());
         }
@@ -429,21 +493,27 @@ fn replace_with(
     hook(Stage::Cleanup);
     #[cfg(windows)]
     let cleanup = true;
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let cleanup = false;
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     let cleanup = {
         use std::os::unix::fs::MetadataExt;
-        fs::metadata(&captured).is_ok_and(|m| m.nlink() == 1)
-            && super::file_lock::holders(&[captured.clone()])
-                .is_ok_and(|holders| holders.is_empty())
-            && fs::read(&captured).is_ok_and(|data| data == expected)
+        let nlink = fs::metadata(&captured).map(|m| m.nlink()).unwrap_or(0);
+        if nlink != 1 {
+            false
+        } else {
+            let holders = super::file_lock::holders(std::slice::from_ref(&captured));
+            let holders_ok = holders.as_deref().map_err(String::as_str);
+            let content_matches = holders_ok.is_ok_and(|list| list.is_empty())
+                && fs::read(&captured).is_ok_and(|data| data == expected);
+            should_cleanup_unix_capture(nlink, holders_ok, content_matches)
+        }
     };
     if cleanup && fs::remove_file(&captured).is_ok() {
-        // Windows sharing excluded all writers to the captured handle.
+        // Windows sharing excluded all writers to the captured handle; on Unix
+        // we verified nlink == 1, zero open holders, and unchanged bytes.
         let _ = fs::remove_file(dir.join("PENDING"));
         let _ = fs::remove_file(dir.join("COMMITTED"));
         let _ = fs::remove_dir(&dir);
+        let _ = sync_parent_dir(&dir);
     }
     // Retain uncertain Unix captures, including aliases/open descriptors, so
     // a late in-place update is recoverable. Conflicted captures are never pruned.
@@ -754,5 +824,37 @@ mod tests {
         assert!(ready.exists());
         assert!(result.is_err());
         assert_eq!(fs::read(&path).unwrap(), b"patched");
+    }
+
+    #[test]
+    fn unix_capture_cleanup_requires_single_link_no_holders_and_exact_bytes() {
+        let empty: &[String] = &[];
+        let busy = vec!["antigravity (PID 1234)".to_string()];
+        assert!(should_cleanup_unix_capture(1, Ok(empty), true));
+        assert!(!should_cleanup_unix_capture(0, Ok(empty), true));
+        assert!(!should_cleanup_unix_capture(2, Ok(empty), true));
+        assert!(!should_cleanup_unix_capture(1, Ok(&busy), true));
+        assert!(!should_cleanup_unix_capture(1, Err("lsof unavailable"), true));
+        assert!(!should_cleanup_unix_capture(1, Ok(empty), false));
+    }
+
+    #[test]
+    fn sync_parent_dir_and_transaction_cleanup_succeed_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("language_server");
+        replace(&path, None, Some(b"stock-v1")).unwrap();
+        sync_parent_dir(&path).unwrap();
+        replace(&path, Some(b"stock-v1"), Some(b"patched-v1")).unwrap();
+        replace(&path, Some(b"patched-v1"), Some(b"stock-v1")).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"stock-v1");
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".ag-transaction-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "unexpected leftover .ag-transaction-* directories: {leftovers:?}"
+        );
     }
 }

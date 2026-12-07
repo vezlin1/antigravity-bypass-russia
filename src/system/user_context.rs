@@ -545,31 +545,51 @@ mod windows {
 }
 
 #[cfg(any(unix, test))]
+fn parse_valid_uid(raw: &str) -> Result<u32, String> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("Некорректный UID инициатора".into());
+    }
+    raw.parse::<u32>()
+        .ok()
+        .filter(|&id| id != 0 && id != u32::MAX)
+        .ok_or_else(|| "Некорректный UID инициатора".into())
+}
+
+/// Resolve the originating Unix user ID with strict trust priority:
+/// 1. Elevation environment set by `sudo`/`pkexec` (`SUDO_UID`, then `PKEXEC_UID`)
+///    always overrides any CLI `--abr-origin-uid=` flag (fail-closed if malformed).
+/// 2. Kernel real UID (`getuid() != 0`, e.g. setuid execution) overrides CLI flags.
+/// 3. CLI `--abr-origin-uid=` is accepted only when elevated with `real == 0` and
+///    neither `SUDO_UID` nor `PKEXEC_UID` is present (e.g. macOS `osascript`).
+/// 4. `/dev/console` owner as last-resort fallback for macOS GUI launches.
+#[cfg(any(unix, test))]
 fn select_uid(
     real: u32,
     elevated: bool,
     handed: Option<&str>,
     sudo: Option<&str>,
+    pkexec: Option<&str>,
     console: Option<u32>,
 ) -> Result<u32, String> {
     if !elevated {
         if handed.is_some() {
             return Err("UID инициатора требует повышения прав".into());
         }
-        return (real != 0)
+        return (real != 0 && real != u32::MAX)
             .then_some(real)
             .ok_or_else(|| "Не найден пользователь".into());
     }
-    if let Some(uid) = handed.or(sudo) {
-        return uid
-            .parse::<u32>()
-            .ok()
-            .filter(|id| *id != 0)
-            .ok_or_else(|| "Некорректный UID инициатора".into());
+    if let Some(uid) = sudo.or(pkexec) {
+        return parse_valid_uid(uid);
     }
-    (real != 0)
-        .then_some(real)
-        .or(console.filter(|id| *id != 0))
+    if real != 0 && real != u32::MAX {
+        return Ok(real);
+    }
+    if let Some(uid) = handed {
+        return parse_valid_uid(uid);
+    }
+    console
+        .filter(|&id| id != 0 && id != u32::MAX)
         .ok_or_else(|| "Не найден пользователь; запускайте утилиту из своей сессии".into())
 }
 
@@ -635,7 +655,13 @@ mod unix {
         let real = unsafe { libc::getuid() };
         let elevated = unsafe { libc::geteuid() } == 0;
         let sudo = std::env::var("SUDO_UID").ok();
-        let console = if elevated && handed.is_none() && sudo.is_none() && real == 0 {
+        let pkexec = std::env::var("PKEXEC_UID").ok();
+        let console = if elevated
+            && sudo.is_none()
+            && pkexec.is_none()
+            && handed.is_none()
+            && real == 0
+        {
             std::fs::metadata("/dev/console").ok().map(|m| {
                 use std::os::unix::fs::MetadataExt;
                 m.uid()
@@ -643,7 +669,14 @@ mod unix {
         } else {
             None
         };
-        select_uid(real, elevated, handed, sudo.as_deref(), console)
+        select_uid(
+            real,
+            elevated,
+            handed,
+            sudo.as_deref(),
+            pkexec.as_deref(),
+            console,
+        )
     }
 
     pub(super) fn initialize(handed: Option<&str>) -> Result<(), String> {
@@ -712,20 +745,70 @@ mod tests {
     #[test]
     fn sudo_selects_one_origin_and_never_adds_an_unrelated_console_user() {
         assert_eq!(
-            select_uid(0, true, None, Some("501"), Some(502)).unwrap(),
+            select_uid(0, true, None, Some("501"), None, Some(502)).unwrap(),
             501
         );
         assert_eq!(
-            select_uid(0, true, Some("503"), None, Some(502)).unwrap(),
+            select_uid(0, true, Some("503"), None, None, Some(502)).unwrap(),
             503
         );
         assert_eq!(
-            select_uid(501, false, None, Some("502"), Some(502)).unwrap(),
+            select_uid(501, false, None, Some("502"), None, Some(502)).unwrap(),
             501
         );
-        assert_eq!(select_uid(0, true, None, None, Some(502)).unwrap(), 502);
-        assert!(select_uid(0, true, None, Some("0"), Some(502)).is_err());
-        assert!(select_uid(501, false, Some("502"), None, None).is_err());
+        assert_eq!(
+            select_uid(0, true, None, None, None, Some(502)).unwrap(),
+            502
+        );
+        assert!(select_uid(0, true, None, Some("0"), None, Some(502)).is_err());
+        assert!(select_uid(501, false, Some("502"), None, None, None).is_err());
+    }
+
+    #[test]
+    fn sudo_and_pkexec_uid_strictly_override_cli_origin_uid_and_validate_safely() {
+        // SUDO_UID strictly overrides spoofed --abr-origin-uid=.
+        assert_eq!(
+            select_uid(0, true, Some("1001"), Some("1000"), None, Some(502)).unwrap(),
+            1000
+        );
+        // PKEXEC_UID strictly overrides spoofed --abr-origin-uid=.
+        assert_eq!(
+            select_uid(0, true, Some("1001"), None, Some("1000"), Some(502)).unwrap(),
+            1000
+        );
+        // SUDO_UID takes precedence over PKEXEC_UID if both exist.
+        assert_eq!(
+            select_uid(0, true, Some("1002"), Some("1000"), Some("1001"), None).unwrap(),
+            1000
+        );
+        // Kernel real UID takes precedence over CLI flag when elevated without SUDO/PKEXEC.
+        assert_eq!(
+            select_uid(1000, true, Some("1001"), None, None, Some(502)).unwrap(),
+            1000
+        );
+        // Invalid SUDO_UID / PKEXEC_UID fails closed and never falls through to CLI flag.
+        for bad in ["0", "", "abc", "-1", "+1000", " 1000", "4294967295"] {
+            assert!(
+                select_uid(0, true, Some("1001"), Some(bad), None, Some(502)).is_err(),
+                "SUDO_UID={bad:?} must fail closed"
+            );
+            assert!(
+                select_uid(0, true, Some("1001"), None, Some(bad), Some(502)).is_err(),
+                "PKEXEC_UID={bad:?} must fail closed"
+            );
+            assert!(
+                select_uid(0, true, Some(bad), None, None, Some(502)).is_err(),
+                "handed={bad:?} must fail"
+            );
+        }
+        // Invalid console UID (0 or u32::MAX) is rejected.
+        assert!(select_uid(0, true, None, None, None, Some(0)).is_err());
+        assert!(select_uid(0, true, None, None, None, Some(u32::MAX)).is_err());
+        // nobody (65534) remains valid (used by Linux runtime CI harness).
+        assert_eq!(
+            select_uid(0, true, None, Some("65534"), None, None).unwrap(),
+            65534
+        );
     }
     #[test]
     fn informational_commands_and_worker_do_not_require_a_logged_in_macos_user() {
@@ -755,7 +838,7 @@ mod tests {
     }
     #[test]
     fn moved_home_is_selected_from_the_originating_account_without_users_directory_guessing() {
-        let uid = select_uid(0, true, None, Some("501"), Some(502)).unwrap();
+        let uid = select_uid(0, true, None, Some("501"), None, Some(502)).unwrap();
         let relocated = std::env::temp_dir()
             .join("External Volume")
             .join("Moved Home");

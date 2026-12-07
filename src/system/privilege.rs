@@ -208,10 +208,13 @@ pub fn ensure_admin() {
                 .map(|s| shell_quote(&s))
                 .collect::<Vec<_>>()
                 .join(" ");
-            let script = format!(
-                "do shell script {} with administrator privileges",
-                serde_json::to_string(&command).unwrap()
-            );
+            let script = match applescript_string_literal(&command) {
+                Ok(literal) => format!("do shell script {literal} with administrator privileges"),
+                Err(error) => {
+                    eprintln!("Не удалось подготовить команду повышения прав: {error}");
+                    std::process::exit(1);
+                }
+            };
             let status = Command::new("/usr/bin/osascript")
                 .args(["-e", &script])
                 .status();
@@ -232,33 +235,88 @@ pub fn ensure_admin() {
             std::process::exit(1);
         });
         let is_tty = unsafe { libc::isatty(0) == 1 };
-        if is_tty {
-            let mut cmd = Command::new("sudo");
-            cmd.arg(current_exe);
-            for a in args {
-                cmd.arg(a);
+        let run_elevator = |bin: &std::path::Path| -> ! {
+            match Command::new(bin).arg(&current_exe).args(&args).spawn() {
+                Ok(mut child) => {
+                    let status = child.wait().unwrap_or_default();
+                    std::process::exit(status.code().unwrap_or(1));
+                }
+                Err(error) => {
+                    eprintln!("Не удалось запустить {}: {error}", bin.display());
+                    std::process::exit(1);
+                }
             }
-            if let Ok(mut child) = cmd.spawn() {
-                let status = child.wait().unwrap_or_default();
-                std::process::exit(status.code().unwrap_or(1));
+        };
+        if is_tty {
+            if let Some(sudo) = resolve_trusted_elevator(LINUX_SUDO_PATHS) {
+                run_elevator(&sudo);
             }
         } else {
-            if let Ok(mut child) = Command::new("pkexec").arg(&current_exe).args(&args).spawn() {
-                let status = child.wait().unwrap_or_default();
-                std::process::exit(status.code().unwrap_or(1));
+            if let Some(pkexec) = resolve_trusted_elevator(LINUX_PKEXEC_PATHS) {
+                if let Ok(mut child) = Command::new(&pkexec).arg(&current_exe).args(&args).spawn() {
+                    let status = child.wait().unwrap_or_default();
+                    std::process::exit(status.code().unwrap_or(1));
+                }
             }
-            let mut cmd = Command::new("sudo");
-            cmd.arg(current_exe);
-            for a in args {
-                cmd.arg(a);
-            }
-            if let Ok(mut child) = cmd.spawn() {
-                let status = child.wait().unwrap_or_default();
-                std::process::exit(status.code().unwrap_or(1));
+            if let Some(sudo) = resolve_trusted_elevator(LINUX_SUDO_PATHS) {
+                run_elevator(&sudo);
             }
         }
+        eprintln!(
+            "Не найден доверенный системный sudo/pkexec (/usr/bin/sudo, /bin/sudo, /usr/bin/pkexec). Запустите утилиту от имени root."
+        );
         std::process::exit(1);
     }
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+const LINUX_SUDO_PATHS: &[&str] = &["/usr/bin/sudo", "/bin/sudo"];
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+const LINUX_PKEXEC_PATHS: &[&str] = &["/usr/bin/pkexec", "/bin/pkexec"];
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn resolve_trusted_elevator_from(
+    candidates: &[&str],
+    mut is_valid_binary: impl FnMut(&std::path::Path) -> bool,
+) -> Option<std::path::PathBuf> {
+    for &candidate in candidates {
+        let path = std::path::Path::new(candidate);
+        if candidate.starts_with('/') && is_valid_binary(path) {
+            return Some(path.to_path_buf());
+        }
+    }
+    None
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn resolve_trusted_elevator(candidates: &[&str]) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    resolve_trusted_elevator_from(candidates, |path| {
+        std::fs::metadata(path).is_ok_and(|meta| {
+            meta.is_file() && meta.uid() == 0 && (meta.permissions().mode() & 0o111) != 0
+        })
+    })
+}
+
+/// Escape an AppleScript string literal without `\u00xx` escapes (which
+/// AppleScript does not decode) and reject embedded control characters.
+#[cfg(any(target_os = "macos", test))]
+fn applescript_string_literal(value: &str) -> Result<String, String> {
+    if value.chars().any(char::is_control) {
+        return Err("Аргумент содержит недопустимые управляющие символы".into());
+    }
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    Ok(out)
 }
 
 /// Microsoft CRT argument escaping, including a path ending with backslashes.
@@ -303,5 +361,61 @@ mod tests {
             String::from_utf16(&output[..output.len() - 1]).unwrap(),
             r#""patch-files" "C:\My App\\" "a\"b""#
         );
+    }
+
+    #[test]
+    fn linux_elevation_uses_only_trusted_absolute_paths_never_path_lookup() {
+        for &p in LINUX_SUDO_PATHS.iter().chain(LINUX_PKEXEC_PATHS.iter()) {
+            assert!(p.starts_with('/'), "must be absolute: {p}");
+            assert!(
+                p.starts_with("/usr/bin/") || p.starts_with("/bin/"),
+                "must be in trusted system bin dir: {p}"
+            );
+        }
+
+        // Prefers /usr/bin/sudo when present.
+        assert_eq!(
+            resolve_trusted_elevator_from(LINUX_SUDO_PATHS, |p| {
+                p == std::path::Path::new("/usr/bin/sudo")
+                    || p == std::path::Path::new("/bin/sudo")
+            }),
+            Some(std::path::PathBuf::from("/usr/bin/sudo"))
+        );
+
+        // Falls back to /bin/sudo when /usr/bin/sudo is missing.
+        assert_eq!(
+            resolve_trusted_elevator_from(LINUX_SUDO_PATHS, |p| {
+                p == std::path::Path::new("/bin/sudo")
+            }),
+            Some(std::path::PathBuf::from("/bin/sudo"))
+        );
+
+        // Resolves /usr/bin/pkexec.
+        assert_eq!(
+            resolve_trusted_elevator_from(LINUX_PKEXEC_PATHS, |p| {
+                p == std::path::Path::new("/usr/bin/pkexec")
+            }),
+            Some(std::path::PathBuf::from("/usr/bin/pkexec"))
+        );
+
+        // Returns None when no trusted binary exists.
+        assert_eq!(resolve_trusted_elevator_from(LINUX_SUDO_PATHS, |_| false), None);
+
+        // Rejects any bare/relative program name even if validator would return true.
+        assert_eq!(
+            resolve_trusted_elevator_from(&["sudo", "./sudo", "pkexec"], |_| true),
+            None
+        );
+    }
+
+    #[test]
+    fn applescript_literal_escapes_quotes_and_backslashes_and_rejects_control_chars() {
+        assert_eq!(
+            applescript_string_literal(r#"'/Users/Иван/My "App"\tool' '--flag'"#).unwrap(),
+            r#""'/Users/Иван/My \"App\"\\tool' '--flag'""#
+        );
+        assert!(applescript_string_literal("good\nline").is_err());
+        assert!(applescript_string_literal("bad\0nul").is_err());
+        assert!(applescript_string_literal("bad\x1besc").is_err());
     }
 }

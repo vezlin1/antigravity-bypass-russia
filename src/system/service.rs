@@ -19,10 +19,7 @@ pub const EXE_NAME: &str = if cfg!(target_os = "windows") {
 pub fn install_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
-        if let Ok(p) = std::env::var("ProgramData") {
-            return PathBuf::from(p).join("AntigravityBypassRussia");
-        }
-        PathBuf::from("C:\\ProgramData\\AntigravityBypassRussia")
+        windows_acl::program_data_dir().join("AntigravityBypassRussia")
     }
     #[cfg(target_os = "macos")]
     {
@@ -36,6 +33,468 @@ pub fn install_dir() -> PathBuf {
 
 pub fn installed_exe() -> PathBuf {
     install_dir().join(EXE_NAME)
+}
+
+const STDERR_TAIL_MAX_BYTES: u64 = 16 * 1024;
+
+/// Read up to the last `max_lines` non-empty lines from the service stderr log
+/// (`stderr.log` written by macOS LaunchDaemon, falling back to `dns_relay.log`),
+/// reading at most 16 KiB from the tail of the file and refusing symlinks or
+/// non-regular files.
+pub fn read_stderr_tail(max_lines: usize) -> Option<String> {
+    if max_lines == 0 {
+        return None;
+    }
+    let dir = install_dir();
+    read_log_tail_from_path(&dir.join("stderr.log"), max_lines, STDERR_TAIL_MAX_BYTES).or_else(
+        || read_log_tail_from_path(&dir.join("dns_relay.log"), max_lines, STDERR_TAIL_MAX_BYTES),
+    )
+}
+
+fn read_log_tail_from_path(path: &Path, max_lines: usize, max_bytes: u64) -> Option<String> {
+    use std::io::{Seek, SeekFrom};
+    if max_lines == 0 || max_bytes == 0 {
+        return None;
+    }
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return None;
+        }
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    let mut file = options.open(path).ok()?;
+    let opened_meta = file.metadata().ok()?;
+    if !opened_meta.is_file() {
+        return None;
+    }
+    let len = opened_meta.len();
+    if len == 0 {
+        return None;
+    }
+    let start = len.saturating_sub(max_bytes);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    let slice = if start > 0 {
+        // Drop a potentially mid-line partial prefix when seeking past byte 0.
+        match buf.iter().position(|&b| b == b'\n') {
+            Some(pos) => &buf[pos + 1..],
+            None => &buf[..],
+        }
+    } else {
+        &buf[..]
+    };
+    let text = String::from_utf8_lossy(slice);
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let tail_start = lines.len().saturating_sub(max_lines);
+    Some(lines[tail_start..].join("\n"))
+}
+
+#[cfg(windows)]
+mod windows_acl {
+    use std::ffi::{c_void, OsStr, OsString};
+    use std::fs;
+    use std::os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::MetadataExt,
+    };
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
+    use windows_sys::Win32::{
+        Foundation::{
+            CloseHandle, LocalFree, ERROR_ALREADY_EXISTS, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
+            HANDLE, INVALID_HANDLE_VALUE,
+        },
+        Security::{
+            GetSecurityDescriptorDacl, IsWellKnownSid, WinBuiltinAdministratorsSid,
+            WinLocalSystemSid, ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+            PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+        },
+        Storage::FileSystem::{
+            CreateDirectoryW, CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            OPEN_EXISTING,
+        },
+        UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath},
+    };
+
+    /// Protected DACL for `C:\ProgramData\AntigravityBypassRussia`:
+    /// - `NT AUTHORITY\SYSTEM` (`SY`): Full Control (`FA`), inherited by files/subdirs (`OICI`)
+    /// - `BUILTIN\Administrators` (`BA`): Full Control (`FA`), inherited by files/subdirs (`OICI`)
+    /// - `BUILTIN\Users` (`BU`): Read & Execute (`0x1200a9`), inherited by files/subdirs (`OICI`)
+    /// - Protected (`P`) disables inherited `CREATOR OWNER` Full Control from `ProgramData`.
+    pub(super) const INSTALL_DIR_SDDL: &str =
+        "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
+
+    const SDDL_REVISION_1: u32 = 1;
+    const SE_FILE_OBJECT: u32 = 1;
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const KF_FLAG_DONT_VERIFY: u32 = 0x0000_4000;
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(pointer: *const c_void);
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: *const u16,
+            string_sd_revision: u32,
+            security_descriptor: *mut PSECURITY_DESCRIPTOR,
+            security_descriptor_size: *mut u32,
+        ) -> i32;
+        fn GetSecurityInfo(
+            handle: HANDLE,
+            object_type: u32,
+            security_info: u32,
+            ppsid_owner: *mut *mut c_void,
+            ppsid_group: *mut *mut c_void,
+            pp_dacl: *mut *mut ACL,
+            pp_sacl: *mut *mut ACL,
+            pp_security_descriptor: *mut PSECURITY_DESCRIPTOR,
+        ) -> u32;
+        fn SetSecurityInfo(
+            handle: HANDLE,
+            object_type: u32,
+            security_info: u32,
+            psid_owner: *mut c_void,
+            psid_group: *mut c_void,
+            p_dacl: *mut ACL,
+            p_sacl: *mut ACL,
+        ) -> u32;
+    }
+
+    pub(super) struct LocalMem(pub(super) *mut c_void);
+    impl Drop for LocalMem {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn wide_nul(value: &OsStr) -> Vec<u16> {
+        value.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    pub(super) fn resolve_known_program_data() -> Result<PathBuf, String> {
+        let mut raw = std::ptr::null_mut();
+        let hr = unsafe {
+            SHGetKnownFolderPath(
+                &FOLDERID_ProgramData,
+                KF_FLAG_DONT_VERIFY,
+                std::ptr::null_mut(),
+                &mut raw,
+            )
+        };
+        if hr < 0 {
+            return Err(format!("SHGetKnownFolderPath(ProgramData): HRESULT {hr:#x}"));
+        }
+        if raw.is_null() {
+            return Err("SHGetKnownFolderPath(ProgramData) вернул пустой путь".into());
+        }
+        let mut len = 0usize;
+        while unsafe { *raw.add(len) } != 0 {
+            len += 1;
+        }
+        let path = PathBuf::from(OsString::from_wide(unsafe {
+            std::slice::from_raw_parts(raw, len)
+        }));
+        unsafe {
+            CoTaskMemFree(raw.cast());
+        }
+        if !path.is_absolute() {
+            return Err("Путь ProgramData не является абсолютным".into());
+        }
+        Ok(path)
+    }
+
+    pub(super) fn program_data_dir() -> PathBuf {
+        static PROGRAM_DATA: OnceLock<PathBuf> = OnceLock::new();
+        PROGRAM_DATA
+            .get_or_init(|| {
+                resolve_known_program_data()
+                    .unwrap_or_else(|_| PathBuf::from(r"C:\ProgramData"))
+            })
+            .clone()
+    }
+
+    pub(super) fn parse_sddl_descriptor(sddl: &str) -> Result<LocalMem, String> {
+        let wide = wide_nul(OsStr::new(sddl));
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        } == 0
+            || sd.is_null()
+        {
+            return Err(format!(
+                "Не удалось разобрать SDDL каталога службы: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(LocalMem(sd))
+    }
+
+    pub(super) fn extract_dacl(sd: PSECURITY_DESCRIPTOR) -> Result<*mut ACL, String> {
+        let mut present: i32 = 0;
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut defaulted: i32 = 0;
+        if unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) } == 0 {
+            return Err(format!(
+                "Не удалось извлечь DACL из SDDL: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        if present == 0 || dacl.is_null() {
+            return Err("В защищённом SDDL отсутствует DACL".into());
+        }
+        Ok(dacl)
+    }
+
+    pub(super) fn is_trusted_owner_sid(sid: *mut c_void) -> bool {
+        if sid.is_null() {
+            return false;
+        }
+        unsafe {
+            IsWellKnownSid(sid, WinLocalSystemSid) != 0
+                || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
+        }
+    }
+
+    pub(super) fn reject_reparse_point_if_exists(path: &Path) -> Result<(), String> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                    || meta.file_type().is_symlink()
+                {
+                    return Err(format!(
+                        "Путь службы {} является символической ссылкой или junction (reparse point); операция отменена",
+                        path.display()
+                    ));
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("Проверка пути службы {}: {e}", path.display())),
+        }
+    }
+
+    pub(super) fn reject_reparse_point_or_non_dir(path: &Path) -> Result<bool, String> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                    || meta.file_type().is_symlink()
+                {
+                    return Err(format!(
+                        "Каталог службы {} является символической ссылкой или junction (reparse point); установка отменена",
+                        path.display()
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(format!(
+                        "Путь каталога службы {} не является каталогом",
+                        path.display()
+                    ));
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(format!("Проверка каталога службы {}: {e}", path.display())),
+        }
+    }
+
+    /// Create (with strict SDDL) or validate an existing Windows service install
+    /// directory: rejects reparse points/junctions, verifies owner is
+    /// `BUILTIN\Administrators` or `NT AUTHORITY\SYSTEM`, and enforces the
+    /// protected DACL on the opened directory handle without TOCTOU races.
+    pub(super) fn ensure_hardened_install_dir(dir: &Path) -> Result<(), String> {
+        if let Some(parent) = dir.parent() {
+            reject_reparse_point_if_exists(parent)?;
+        }
+        let existed = reject_reparse_point_or_non_dir(dir)?;
+        let sd = parse_sddl_descriptor(INSTALL_DIR_SDDL)?;
+        let dacl = extract_dacl(sd.0)?;
+
+        if !existed {
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd.0,
+                bInheritHandle: 0,
+            };
+            let wide = wide_nul(dir.as_os_str());
+            if unsafe { CreateDirectoryW(wide.as_ptr(), &sa) } == 0 {
+                let err = std::io::Error::last_os_error();
+                match err.raw_os_error().map(|c| c as u32) {
+                    Some(ERROR_ALREADY_EXISTS) => {}
+                    Some(ERROR_PATH_NOT_FOUND) => {
+                        if let Some(parent) = dir.parent() {
+                            fs::create_dir_all(parent).map_err(|e| {
+                                format!(
+                                    "Не удалось создать родительский каталог службы {}: {e}",
+                                    parent.display()
+                                )
+                            })?;
+                            reject_reparse_point_if_exists(parent)?;
+                        }
+                        if unsafe { CreateDirectoryW(wide.as_ptr(), &sa) } == 0 {
+                            let err2 = std::io::Error::last_os_error();
+                            if err2.raw_os_error().map(|c| c as u32) != Some(ERROR_ALREADY_EXISTS) {
+                                return Err(format!(
+                                    "Не удалось создать директорию службы {}: {err2}",
+                                    dir.display()
+                                ));
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(format!(
+                            "Не удалось создать директорию службы {}: {err}",
+                            dir.display()
+                        ));
+                    }
+                }
+            }
+        }
+
+        let wide = wide_nul(dir.as_os_str());
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                READ_CONTROL | WRITE_DAC,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            return Err(format!(
+                "Не удалось открыть каталог службы {} для проверки прав: {}",
+                dir.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        let handle = HandleGuard(raw);
+
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(handle.0, &mut info) } == 0 {
+            return Err(format!(
+                "Не удалось проверить атрибуты каталога службы {}: {}",
+                dir.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(format!(
+                "Каталог службы {} является ссылкой или junction (reparse point); установка отменена",
+                dir.display()
+            ));
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+            return Err(format!(
+                "Путь каталога службы {} не является каталогом",
+                dir.display()
+            ));
+        }
+
+        let mut owner_sid: *mut c_void = std::ptr::null_mut();
+        let mut owner_sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let owner_code = unsafe {
+            GetSecurityInfo(
+                handle.0,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner_sid,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut owner_sd,
+            )
+        };
+        let _owner_sd_guard = LocalMem(owner_sd);
+        if owner_code != ERROR_SUCCESS {
+            return Err(format!(
+                "Не удалось проверить владельца каталога службы {}: код {owner_code}",
+                dir.display()
+            ));
+        }
+        if !is_trusted_owner_sid(owner_sid) {
+            return Err(format!(
+                "Каталог службы {} принадлежит не Администраторам/SYSTEM (возможна подмена). Удалите каталог вручную от имени администратора и повторите настройку.",
+                dir.display()
+            ));
+        }
+
+        let acl_code = unsafe {
+            SetSecurityInfo(
+                handle.0,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null_mut(),
+            )
+        };
+        if acl_code != ERROR_SUCCESS {
+            return Err(format!(
+                "Не удалось применить защищённый ACL на каталог службы {}: код {acl_code}",
+                dir.display()
+            ));
+        }
+
+        Ok(())
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -88,6 +547,8 @@ fn unload_mac_job() -> Result<(), String> {
 
 #[cfg(test)]
 mod launchd_tests {
+    use super::*;
+
     #[test]
     fn absent_job_is_idempotent_but_query_failure_blocks_cleanup() {
         assert_eq!(
@@ -100,6 +561,129 @@ mod launchd_tests {
         );
         assert!(super::classify_launchd_query(false, Some(1), "Operation not permitted").is_err());
         assert!(super::classify_launchd_query(false, None, "").is_err());
+    }
+
+    #[test]
+    fn macos_plist_uses_standard_priority_and_short_throttle_interval() {
+        let plist = macos_launchd_plist(
+            Path::new("/Library/Application Support/AntigravityBypassRussia/ag_dns"),
+            Path::new("/Library/Application Support/AntigravityBypassRussia"),
+        );
+        assert!(plist.contains("<key>ProcessType</key>\n    <string>Standard</string>"));
+        assert!(plist.contains("<key>Nice</key>\n    <integer>0</integer>"));
+        assert!(plist.contains("<key>ThrottleInterval</key>\n    <integer>2</integer>"));
+        assert!(!plist.contains("LowPriorityIO"));
+        assert!(!plist.contains("<string>Background</string>"));
+        assert!(!plist.contains("<integer>10</integer>"));
+        assert!(!plist.contains("<integer>30</integer>"));
+    }
+
+    #[test]
+    fn load_mac_job_runs_enable_bootstrap_and_kickstart_in_order() {
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        let mut logs: Vec<String> = Vec::new();
+        let target = format!("system/{LAUNCHD_LABEL}");
+        load_mac_job_with(
+            |args| {
+                calls.push(args.iter().map(|s| (*s).to_string()).collect());
+                Ok(LaunchctlOutcome {
+                    success: true,
+                    stderr: String::new(),
+                })
+            },
+            |msg| logs.push(msg.to_string()),
+        )
+        .unwrap();
+        assert_eq!(
+            calls,
+            vec![
+                vec!["enable".to_string(), target.clone()],
+                vec![
+                    "bootstrap".to_string(),
+                    "system".to_string(),
+                    LAUNCHD_PLIST.to_string()
+                ],
+                vec!["kickstart".to_string(), "-k".to_string(), target],
+            ]
+        );
+        assert!(logs.is_empty());
+    }
+
+    #[test]
+    fn load_mac_job_falls_back_to_load_w_and_reports_stderr_on_failure() {
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        let mut logs: Vec<String> = Vec::new();
+        load_mac_job_with(
+            |args| {
+                calls.push(args.iter().map(|s| (*s).to_string()).collect());
+                let success = args[0] != "bootstrap";
+                Ok(LaunchctlOutcome {
+                    success,
+                    stderr: if success {
+                        String::new()
+                    } else {
+                        "Bootstrap failed: 5: Input/output error".into()
+                    },
+                })
+            },
+            |msg| logs.push(msg.to_string()),
+        )
+        .unwrap();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0][0], "enable");
+        assert_eq!(calls[1][0], "bootstrap");
+        assert_eq!(calls[2], vec!["load", "-w", LAUNCHD_PLIST]);
+        assert_eq!(calls[3][0], "kickstart");
+        assert!(logs.iter().any(|l| l.contains("Bootstrap failed: 5")));
+
+        let err = load_mac_job_with(
+            |args| {
+                Ok(LaunchctlOutcome {
+                    success: false,
+                    stderr: format!("{} error", args[0]),
+                })
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.contains("bootstrap: bootstrap error"), "{err}");
+        assert!(err.contains("load -w: load error"), "{err}");
+    }
+
+    #[test]
+    fn read_stderr_tail_bounds_bytes_and_extracts_last_non_empty_lines() {
+        let temp = tempfile::tempdir().unwrap();
+        let log = temp.path().join("stderr.log");
+        assert_eq!(read_log_tail_from_path(&log, 10, 1024), None);
+
+        fs::write(&log, b"   \n\n  \r\n").unwrap();
+        assert_eq!(read_log_tail_from_path(&log, 10, 1024), None);
+        assert_eq!(read_log_tail_from_path(&log, 0, 1024), None);
+
+        fs::write(
+            &log,
+            b"line 1\n\nline 2\nline 3\n  line 4  \nline 5\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_log_tail_from_path(&log, 3, 1024).as_deref(),
+            Some("line 3\nline 4\nline 5")
+        );
+
+        // Large file exceeding byte budget must drop the partial first line cleanly.
+        let mut big = String::new();
+        for i in 0..200 {
+            big.push_str(&format!("entry-{i:04}: padding-payload-0123456789\n"));
+        }
+        fs::write(&log, big.as_bytes()).unwrap();
+        let tail = read_log_tail_from_path(&log, 2, 120).unwrap();
+        assert_eq!(
+            tail,
+            "entry-0198: padding-payload-0123456789\nentry-0199: padding-payload-0123456789"
+        );
+
+        // Refuses non-regular files (directories).
+        assert_eq!(read_log_tail_from_path(temp.path(), 5, 1024), None);
     }
 }
 
@@ -175,6 +759,89 @@ mod windows_tests {
                 None => assert!(result.unwrap_err().contains("scheduler query failed")),
             }
         }
+    }
+
+    #[test]
+    fn program_data_resolves_via_known_folder_and_install_dir_uses_it() {
+        let pd = windows_acl::resolve_known_program_data().unwrap();
+        assert!(pd.is_absolute(), "ProgramData must be absolute: {pd:?}");
+        assert!(pd.is_dir(), "ProgramData must exist: {pd:?}");
+        assert_eq!(install_dir(), pd.join("AntigravityBypassRussia"));
+    }
+
+    #[test]
+    fn install_dir_sddl_parses_into_valid_protected_dacl() {
+        let sd = windows_acl::parse_sddl_descriptor(windows_acl::INSTALL_DIR_SDDL).unwrap();
+        assert!(!sd.0.is_null());
+        let dacl = windows_acl::extract_dacl(sd.0).unwrap();
+        assert!(!dacl.is_null());
+    }
+
+    #[test]
+    fn trusted_owner_sid_accepts_only_system_and_administrators() {
+        use windows_sys::Win32::Security::{
+            CreateWellKnownSid, WinBuiltinAdministratorsSid, WinBuiltinUsersSid,
+            WinLocalSystemSid, WinWorldSid,
+        };
+        assert!(!windows_acl::is_trusted_owner_sid(std::ptr::null_mut()));
+        for (sid_type, expected) in [
+            (WinLocalSystemSid, true),
+            (WinBuiltinAdministratorsSid, true),
+            (WinBuiltinUsersSid, false),
+            (WinWorldSid, false),
+        ] {
+            let mut buf = [0u8; 68];
+            let mut size = buf.len() as u32;
+            assert_ne!(
+                unsafe {
+                    CreateWellKnownSid(
+                        sid_type,
+                        std::ptr::null_mut(),
+                        buf.as_mut_ptr().cast(),
+                        &mut size,
+                    )
+                },
+                0
+            );
+            assert_eq!(
+                windows_acl::is_trusted_owner_sid(buf.as_mut_ptr().cast()),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn windows_install_dir_hardening_rejects_files_and_ntfs_junctions() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("real-target");
+        fs::create_dir(&target).unwrap();
+        assert!(windows_acl::reject_reparse_point_or_non_dir(&target).unwrap());
+        assert!(!windows_acl::reject_reparse_point_or_non_dir(&temp.path().join("absent")).unwrap());
+
+        let regular_file = temp.path().join("not-a-dir");
+        fs::write(&regular_file, b"x").unwrap();
+        assert!(windows_acl::reject_reparse_point_or_non_dir(&regular_file).is_err());
+
+        // mklink /J creates an NTFS junction without requiring elevation.
+        let junction = temp.path().join("junction-dir");
+        let cmd_exe = std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into());
+        let out = std::process::Command::new(cmd_exe)
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "mklink /J failed: {out:?}");
+
+        let err = windows_acl::reject_reparse_point_or_non_dir(&junction).unwrap_err();
+        assert!(err.contains("reparse point") || err.contains("junction"), "{err}");
+        let err2 = windows_acl::ensure_hardened_install_dir(&junction).unwrap_err();
+        assert!(
+            err2.contains("reparse point") || err2.contains("junction"),
+            "{err2}"
+        );
+        // Clean up junction cleanly before tempdir drops.
+        let _ = fs::remove_dir(&junction);
     }
 }
 
@@ -639,13 +1306,11 @@ fn macos_launchd_plist(dst: &Path, dir: &Path) -> String {
         <true/>
     </dict>
     <key>ProcessType</key>
-    <string>Background</string>
+    <string>Standard</string>
     <key>Nice</key>
-    <integer>10</integer>
-    <key>LowPriorityIO</key>
-    <true/>
+    <integer>0</integer>
     <key>ThrottleInterval</key>
-    <integer>30</integer>
+    <integer>2</integer>
     <key>StandardErrorPath</key>
     <string>{}</string>
     <key>StandardOutPath</key>
@@ -916,8 +1581,8 @@ impl RelayBackup {
         if self.registered {
             if let Some(xml) = self.task_xml.as_deref() {
                 let dir = install_dir();
-                let _ = fs::create_dir_all(&dir);
-                let _ = import_windows_task_xml_bytes(&dir, xml);
+                windows_acl::ensure_hardened_install_dir(&dir)?;
+                import_windows_task_xml_bytes(&dir, xml)?;
             }
         }
         #[cfg(target_os = "macos")]
@@ -1091,6 +1756,9 @@ impl Drop for Maintenance {
 
 pub fn enable(reuse_registration: bool, replacement_attempted: &mut bool) -> Result<(), String> {
     let dir = install_dir();
+    #[cfg(windows)]
+    windows_acl::ensure_hardened_install_dir(&dir)?;
+    #[cfg(not(windows))]
     fs::create_dir_all(&dir).map_err(|e| {
         format!(
             "Не удалось создать директорию службы {}: {}",
@@ -1099,6 +1767,11 @@ pub fn enable(reuse_registration: bool, replacement_attempted: &mut bool) -> Res
         )
     })?;
 
+    #[cfg(windows)]
+    {
+        windows_acl::reject_reparse_point_if_exists(&installed_exe())?;
+        windows_acl::reject_reparse_point_if_exists(&maintenance_marker())?;
+    }
     #[cfg(windows)]
     let maintenance = Maintenance::begin();
     let src = std::env::current_exe()
@@ -1243,20 +1916,103 @@ pub fn enable(reuse_registration: bool, replacement_attempted: &mut bool) -> Res
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
-fn load_mac_job() -> Result<(), String> {
-    if crate::system::command::output("launchctl", ["bootstrap", "system", LAUNCHD_PLIST])
-        .is_ok_and(|out| out.status.success())
-    {
-        return Ok(());
+#[cfg(any(target_os = "macos", test))]
+struct LaunchctlOutcome {
+    success: bool,
+    stderr: String,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn load_mac_job_with<F, L>(mut run: F, mut log: L) -> Result<(), String>
+where
+    F: FnMut(&[&str]) -> Result<LaunchctlOutcome, String>,
+    L: FnMut(&str),
+{
+    let target = format!("system/{LAUNCHD_LABEL}");
+    // Clear any stale disabled override before bootstrapping so launchd
+    // actually starts the daemon (#89).
+    match run(&["enable", &target]) {
+        Ok(out) if !out.success && !out.stderr.trim().is_empty() => {
+            log(&format!("launchctl enable {target}: {}", out.stderr.trim()));
+        }
+        Err(err) => {
+            log(&format!("launchctl enable {target}: {err}"));
+        }
+        _ => {}
     }
-    let fallback = crate::system::command::output("launchctl", ["load", "-w", LAUNCHD_PLIST])
+
+    let bootstrap_err = match run(&["bootstrap", "system", LAUNCHD_PLIST]) {
+        Ok(out) if out.success => {
+            // Force immediate start (killing any stale instance) rather than
+            // waiting on launchd throttling.
+            match run(&["kickstart", "-k", &target]) {
+                Ok(kout) if !kout.success => {
+                    let detail = kout.stderr.trim();
+                    if !detail.is_empty() {
+                        log(&format!("launchctl kickstart -k {target}: {detail}"));
+                    }
+                }
+                Err(err) => {
+                    log(&format!("launchctl kickstart -k {target}: {err}"));
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        Ok(out) => out.stderr.trim().to_string(),
+        Err(err) => err,
+    };
+    if !bootstrap_err.is_empty() {
+        log(&format!("launchctl bootstrap system: {bootstrap_err}"));
+    }
+
+    let fallback = run(&["load", "-w", LAUNCHD_PLIST])
         .map_err(|e| format!("launchctl load failed: {e}"))?;
-    if fallback.status.success() {
+    if fallback.success {
+        if let Ok(kout) = run(&["kickstart", "-k", &target]) {
+            if !kout.success && !kout.stderr.trim().is_empty() {
+                log(&format!(
+                    "launchctl kickstart -k {target}: {}",
+                    kout.stderr.trim()
+                ));
+            }
+        }
         Ok(())
     } else {
-        Err("Не удалось загрузить LaunchDaemon через launchctl".into())
+        let fb_err = fallback.stderr.trim();
+        let mut detail = String::new();
+        if !bootstrap_err.is_empty() {
+            detail.push_str(&format!("bootstrap: {bootstrap_err}"));
+        }
+        if !fb_err.is_empty() {
+            if !detail.is_empty() {
+                detail.push_str("; ");
+            }
+            detail.push_str(&format!("load -w: {fb_err}"));
+        }
+        if detail.is_empty() {
+            Err("Не удалось загрузить LaunchDaemon через launchctl".into())
+        } else {
+            Err(format!(
+                "Не удалось загрузить LaunchDaemon через launchctl ({detail})"
+            ))
+        }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn load_mac_job() -> Result<(), String> {
+    load_mac_job_with(
+        |args| {
+            crate::system::command::output("launchctl", args)
+                .map(|out| LaunchctlOutcome {
+                    success: out.status.success(),
+                    stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                })
+                .map_err(|e| e.to_string())
+        },
+        crate::net::relay::log_event,
+    )
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]

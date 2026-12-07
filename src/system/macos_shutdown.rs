@@ -99,6 +99,111 @@ fn protected_ancestors(
     Ok(protected)
 }
 
+#[cfg(any(target_os = "macos", test))]
+const SHIPIT_WAIT_BUDGET: Duration = Duration::from_secs(15);
+#[cfg(any(target_os = "macos", test))]
+const SHIPIT_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const ANTIGRAVITY_BUNDLE_ID_PREFIX: &str = "com.google.antigravity";
+
+fn contains_antigravity_bundle_id(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = lower[offset..].find(ANTIGRAVITY_BUNDLE_ID_PREFIX) {
+        let idx = offset + pos;
+        let before_ok = idx == 0
+            || !matches!(
+                bytes[idx - 1],
+                b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_'
+            );
+        if before_ok {
+            return true;
+        }
+        offset = idx + 1;
+    }
+    false
+}
+
+/// Match Squirrel.Mac `ShipIt` updater processes belonging to `com.google.antigravity*`.
+/// Other Electron apps' `ShipIt` processes (VS Code, Slack, etc.) are ignored.
+fn is_antigravity_shipit(executable: &Path, args: &[String]) -> bool {
+    let is_shipit_exe = executable
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("ShipIt"));
+    if !is_shipit_exe {
+        return false;
+    }
+    if contains_antigravity_bundle_id(&executable.to_string_lossy()) {
+        return true;
+    }
+    args.iter().any(|arg| contains_antigravity_bundle_id(arg))
+}
+
+/// Parse macOS `KERN_PROCARGS2` byte buffer into `argv[0..argc]`.
+/// Layout: `argc` (i32 native endian), NUL-terminated `exec_path`, zero or more
+/// padding NUL bytes, then `argc` NUL-terminated `argv` strings (followed by `envp`).
+fn parse_kern_procargs2(buf: &[u8]) -> Vec<String> {
+    if buf.len() < 4 {
+        return Vec::new();
+    }
+    let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if argc <= 0 || argc > 4096 {
+        return Vec::new();
+    }
+    let rest = &buf[4..];
+    let Some(exec_end) = rest.iter().position(|&b| b == 0) else {
+        return Vec::new();
+    };
+    let mut cursor = exec_end + 1;
+    while cursor < rest.len() && rest[cursor] == 0 {
+        cursor += 1;
+    }
+    let mut args = Vec::with_capacity((argc as usize).min(32));
+    for _ in 0..argc {
+        if cursor >= rest.len() {
+            break;
+        }
+        let end = rest[cursor..]
+            .iter()
+            .position(|&b| b == 0)
+            .map(|rel| cursor + rel)
+            .unwrap_or(rest.len());
+        args.push(String::from_utf8_lossy(&rest[cursor..end]).into_owned());
+        cursor = end.saturating_add(1);
+    }
+    args
+}
+
+fn wait_for_shipit_with<F, E, S>(
+    mut active_shipit: F,
+    mut elapsed: E,
+    mut sleep: S,
+    budget: Duration,
+    poll: Duration,
+) -> Result<(), String>
+where
+    F: FnMut() -> Result<Vec<String>, String>,
+    E: FnMut() -> Duration,
+    S: FnMut(Duration),
+{
+    loop {
+        let active = active_shipit()?;
+        if active.is_empty() {
+            return Ok(());
+        }
+        let now = elapsed();
+        if now >= budget {
+            return Err(format!(
+                "Обновление Antigravity (ShipIt: {}) ещё выполняется. Дождитесь завершения обновления и повторите операцию.",
+                active.join(", ")
+            ));
+        }
+        let wait = poll.min(budget.saturating_sub(now));
+        sleep(wait);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Signal {
     Terminate,
@@ -405,6 +510,131 @@ mod tests {
         assert!(original.same_instance(&reparented));
         assert!(original.label().contains("PID 50"));
     }
+
+    #[test]
+    fn matches_only_antigravity_shipit_processes() {
+        assert!(is_antigravity_shipit(
+            Path::new("/Users/u/Library/Caches/com.google.antigravity.ShipIt/ShipIt"),
+            &[],
+        ));
+        assert!(is_antigravity_shipit(
+            Path::new("/Applications/Antigravity.app/Contents/Frameworks/Squirrel.framework/Versions/A/Resources/ShipIt"),
+            &[
+                "ShipIt".into(),
+                "com.google.antigravity.ShipIt".into(),
+            ],
+        ));
+        assert!(is_antigravity_shipit(
+            Path::new("/private/var/folders/xx/ShipIt"),
+            &[
+                "/private/var/folders/xx/ShipIt".into(),
+                "/Users/u/Library/Caches/com.google.antigravity.ide.ShipIt/ShipItState.plist".into(),
+            ],
+        ));
+        assert!(is_antigravity_shipit(
+            Path::new("/tmp/shipit"),
+            &["COM.GOOGLE.ANTIGRAVITY-insiders.ShipIt".into()],
+        ));
+
+        // Unrelated Electron updaters and non-ShipIt binaries must NOT match.
+        assert!(!is_antigravity_shipit(
+            Path::new("/Users/u/Library/Caches/com.microsoft.VSCode.ShipIt/ShipIt"),
+            &["ShipIt".into(), "com.microsoft.VSCode.ShipIt".into()],
+        ));
+        assert!(!is_antigravity_shipit(
+            Path::new("/Users/u/Library/Caches/com.tinyspeck.slackmacgap.ShipIt/ShipIt"),
+            &["ShipIt".into(), "com.tinyspeck.slackmacgap.ShipIt".into()],
+        ));
+        assert!(!is_antigravity_shipit(
+            Path::new("/usr/bin/grep"),
+            &["grep".into(), "com.google.antigravity.ShipIt".into()],
+        ));
+        assert!(!is_antigravity_shipit(
+            Path::new("/tmp/ShipIt"),
+            &["ShipIt".into(), "evil.com.google.antigravity.ShipIt".into()],
+        ));
+        assert!(!is_antigravity_shipit(
+            Path::new("/tmp/ShipIt"),
+            &["ShipIt".into(), "mycom.google.antigravity.ShipIt".into()],
+        ));
+    }
+
+    #[test]
+    fn parses_kern_procargs2_without_leaking_environment_variables() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&2i32.to_ne_bytes());
+        buf.extend_from_slice(b"/path/to/ShipIt\0\0\0");
+        buf.extend_from_slice(b"/path/to/ShipIt\0com.google.antigravity.ShipIt\0");
+        buf.extend_from_slice(b"ENV_VAR=com.google.antigravity.fake\0");
+        assert_eq!(
+            parse_kern_procargs2(&buf),
+            vec![
+                "/path/to/ShipIt".to_string(),
+                "com.google.antigravity.ShipIt".to_string(),
+            ]
+        );
+
+        // Env var containing com.google.antigravity must not be read as an argv entry.
+        let mut env_only = Vec::new();
+        env_only.extend_from_slice(&1i32.to_ne_bytes());
+        env_only.extend_from_slice(b"/path/to/ShipIt\0");
+        env_only.extend_from_slice(b"/path/to/ShipIt\0");
+        env_only.extend_from_slice(b"FOO=com.google.antigravity.ShipIt\0");
+        let parsed = parse_kern_procargs2(&env_only);
+        assert_eq!(parsed, vec!["/path/to/ShipIt".to_string()]);
+        assert!(!is_antigravity_shipit(Path::new("/path/to/ShipIt"), &parsed));
+
+        assert!(parse_kern_procargs2(&[]).is_empty());
+        assert!(parse_kern_procargs2(&0i32.to_ne_bytes()).is_empty());
+        assert!(parse_kern_procargs2(&(-1i32).to_ne_bytes()).is_empty());
+    }
+
+    #[test]
+    fn wait_for_shipit_returns_immediately_when_idle_polls_until_exit_and_times_out() {
+        let mut sleeps = 0usize;
+        wait_for_shipit_with(
+            || Ok(vec![]),
+            || Duration::ZERO,
+            |_| sleeps += 1,
+            SHIPIT_WAIT_BUDGET,
+            SHIPIT_POLL_INTERVAL,
+        )
+        .unwrap();
+        assert_eq!(sleeps, 0);
+
+        let mut polls = 0usize;
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        wait_for_shipit_with(
+            || {
+                polls += 1;
+                if polls < 3 {
+                    Ok(vec!["/Caches/ShipIt (PID 4242)".into()])
+                } else {
+                    Ok(vec![])
+                }
+            },
+            || clock.get(),
+            |d| clock.set(clock.get() + d),
+            SHIPIT_WAIT_BUDGET,
+            SHIPIT_POLL_INTERVAL,
+        )
+        .unwrap();
+        assert_eq!(polls, 3);
+        assert_eq!(clock.get(), SHIPIT_POLL_INTERVAL * 2);
+
+        let clock = std::cell::Cell::new(Duration::ZERO);
+        let err = wait_for_shipit_with(
+            || Ok(vec!["/Caches/ShipIt (PID 9999)".into()]),
+            || clock.get(),
+            |d| clock.set(clock.get() + d),
+            SHIPIT_WAIT_BUDGET,
+            SHIPIT_POLL_INTERVAL,
+        )
+        .unwrap_err();
+        assert!(err.contains("ShipIt"), "{err}");
+        assert!(err.contains("9999"), "{err}");
+        assert_eq!(clock.get(), SHIPIT_WAIT_BUDGET);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -555,15 +785,108 @@ mod native {
         Err("Список процессов macOS меняется; повторите операцию".into())
     }
 
-    fn scope(paths: &[PathBuf]) -> Result<Scope, String> {
-        let canonicalize = |path: &Path| {
-            std::fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()))
+    fn process_args(pid: u32) -> Vec<String> {
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as i32];
+        let mut size: libc::size_t = 0;
+        let ret = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as u32,
+                std::ptr::null_mut(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
         };
+        if ret != 0 || size == 0 {
+            return Vec::new();
+        }
+        let capped = size.min(64 * 1024);
+        let mut buf = vec![0u8; capped];
+        let mut actual = buf.len();
+        let ret = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as u32,
+                buf.as_mut_ptr().cast(),
+                &mut actual,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if ret != 0 || actual == 0 {
+            return Vec::new();
+        }
+        buf.truncate(actual.min(buf.len()));
+        parse_kern_procargs2(&buf)
+    }
+
+    fn active_antigravity_shipit() -> Result<Vec<String>, String> {
+        let mut active = Vec::new();
+        for process in snapshot()? {
+            let is_shipit = process
+                .executable
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("ShipIt"));
+            if !is_shipit {
+                continue;
+            }
+            let args = process_args(process.pid);
+            if is_antigravity_shipit(&process.executable, &args) {
+                active.push(process.label());
+            }
+        }
+        Ok(active)
+    }
+
+    fn wait_for_shipit() -> Result<(), String> {
+        let started = Instant::now();
+        wait_for_shipit_with(
+            active_antigravity_shipit,
+            || started.elapsed(),
+            std::thread::sleep,
+            SHIPIT_WAIT_BUDGET,
+            SHIPIT_POLL_INTERVAL,
+        )
+    }
+
+    fn canonicalize_or_ancestor(path: &Path) -> Result<PathBuf, String> {
+        match std::fs::canonicalize(path) {
+            Ok(resolved) => Ok(resolved),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // Target may be briefly unlinked during a Squirrel.Mac / ShipIt swap.
+                let mut suffix = Vec::new();
+                let mut cursor = path;
+                while let Some(name) = cursor.file_name() {
+                    suffix.push(name.to_os_string());
+                    let Some(parent) = cursor.parent() else {
+                        break;
+                    };
+                    if let Ok(base) = std::fs::canonicalize(parent) {
+                        let mut resolved = base;
+                        for part in suffix.into_iter().rev() {
+                            resolved.push(part);
+                        }
+                        return Ok(resolved);
+                    }
+                    cursor = parent;
+                }
+                Ok(path.to_path_buf())
+            }
+            Err(error) => Err(format!("{}: {error}", path.display())),
+        }
+    }
+
+    fn scope(paths: &[PathBuf]) -> Result<Scope, String> {
         let files = paths
             .iter()
-            .map(|path| canonicalize(path))
+            .map(|path| canonicalize_or_ancestor(path))
             .collect::<Result<_, _>>()?;
-        let patcher = canonicalize(&std::env::current_exe().map_err(|error| error.to_string())?)?;
+        let patcher = std::fs::canonicalize(
+            &std::env::current_exe().map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
         Ok(Scope::new(files, patcher))
     }
 
@@ -639,6 +962,12 @@ mod native {
                 vec![]
             };
             if targets.is_empty() && holders.is_empty() {
+                // Squirrel.Mac (`ShipIt`) runs outside `Antigravity.app/Contents/`
+                // after a clean `SIGTERM` exit and can overwrite freshly patched files
+                // back to `Stock` (#84). Wait up to 15s for it to finish cleanly.
+                if !scope.bundles.is_empty() {
+                    wait_for_shipit()?;
+                }
                 return Ok(());
             }
             if now >= budget {
