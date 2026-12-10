@@ -792,4 +792,36 @@ mod tests {
         big.resize(65_536, 0);
         assert!(validate_answer(&query, 200, "application/dns-message", &big).is_err());
     }
+
+    #[test]
+    #[ignore = "live network probe; set AGY_DOH_PROBE_JSON to a provider array"]
+    fn live_provider_matrix() {
+        let providers: Vec<crate::net::config::DohProvider> =
+            serde_json::from_str(&std::env::var("AGY_DOH_PROBE_JSON").unwrap()).unwrap();
+        let host = "cloudcode-pa.googleapis.com";
+        let mut query = Vec::new();
+        for label in host.split('.') {
+            query.push(label.len() as u8);
+            query.extend_from_slice(label.as_bytes());
+        }
+        query.extend_from_slice(&[0, 0, 1, 0, 1]);
+        query.splice(
+            0..0,
+            [0xAB, 0xCD, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        );
+        for provider in &providers {
+            let verdict = match crate::net::dns_https::query(provider, &query, 0) {
+                Ok(reply) => {
+                    let addrs = crate::net::client::answer_addrs(&reply);
+                    if addrs.is_empty() {
+                        "пустой ответ".into()
+                    } else {
+                        format!("{addrs:?}")
+                    }
+                }
+                Err(error) => format!("ERR {error}"),
+            };
+            println!("{:>36} => {verdict}", provider.name);
+        }
+    }
 }

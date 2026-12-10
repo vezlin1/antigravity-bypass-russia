@@ -1439,9 +1439,13 @@ mod tests {
         config.doh[0].url = "https://another.test/dns-query".into();
         assert!(key != cache_key(&resolver_pool::from_config(&config).unwrap(), &query, 0));
         config = super::super::config::Config::default();
-        config.provider_order = vec!["eu.geohide.ru".into(), "dns-ai.ru".into()];
+        config.provider_order = vec![
+            "xbox-dns.ru".into(),
+            "dns.comss.one".into(),
+            "cloudflare-dns.com".into(),
+        ];
         assert!(key != cache_key(&resolver_pool::from_config(&config).unwrap(), &query, 0));
-        config.disabled_providers.push("dns-ai.ru".into());
+        config.disabled_providers.push("dns.comss.one".into());
         assert!(key != cache_key(&resolver_pool::from_config(&config).unwrap(), &query, 0));
     }
 

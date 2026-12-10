@@ -220,6 +220,18 @@ fn cli_x64_branches_share_target(bytes: &[u8]) -> bool {
     i64::from(je) == i64::from(jne) + 10
 }
 
+/// The 1.5.28 validate gate: `test rbx,rbx; jne rel8; cmp byte [rax+8],0;
+/// je rel8`, 11 bytes, both branches jumping to the shared epilogue.
+fn cli_x64_validate_branches_share_target(bytes: &[u8]) -> bool {
+    if bytes.len() != 11 {
+        return false;
+    }
+    let rel8 = |b: u8| i64::from(b as i8);
+    let jne = 5 + rel8(bytes[4]);
+    let je = 11 + rel8(bytes[10]);
+    jne == je && jne >= 11
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum X64GateState {
     Stock,
@@ -227,7 +239,17 @@ enum X64GateState {
     Patched,
 }
 
-type X64Gates = Vec<(usize, X64GateState)>;
+/// A login-gate site. `fix_at` selects the profile: the long/backed gates are
+/// fixed 9 bytes into a 19-byte site, the 1.5.28 validate gate 5 bytes into
+/// an 11-byte site.
+#[derive(Clone, Copy, Debug)]
+struct X64Gate {
+    offset: usize,
+    state: X64GateState,
+    fix_at: usize,
+}
+
+type X64Gates = Vec<X64Gate>;
 
 /// Inspect all supported variants together. Looking only for stock/v2 misses
 /// a v1 gate beside a stock gate and would back up a partially patched file.
@@ -250,23 +272,72 @@ fn x64_cli_gates_in(file: &object::File<'_>, data: &[u8]) -> Result<Option<X64Ga
         let bytes = section_bytes(data, &range)?;
         // Separate searches: each variant has a long literal prefix for the
         // regex prefilter, which a combined pattern (`test rax, rax` only) lacks.
-        for (pattern, state) in [
-            (regex_cli_x64_long_orig(), X64GateState::Stock),
-            (regex_cli_x64_long_v1_patched(), X64GateState::Legacy),
-            (regex_cli_x64_long_patched(), X64GateState::Patched),
+        for (pattern, state, fix_at, branches_share_target) in [
+            (
+                regex_cli_x64_long_orig() as &regex::bytes::Regex,
+                X64GateState::Stock,
+                CLI_GATE_X64_LONG_FIX_AT,
+                cli_x64_branches_share_target as fn(&[u8]) -> bool,
+            ),
+            (
+                regex_cli_x64_long_v1_patched(),
+                X64GateState::Legacy,
+                CLI_GATE_X64_LONG_FIX_AT,
+                cli_x64_branches_share_target,
+            ),
+            (
+                regex_cli_x64_long_patched(),
+                X64GateState::Patched,
+                CLI_GATE_X64_LONG_FIX_AT,
+                cli_x64_branches_share_target,
+            ),
+            (
+                regex_cli_x64_validate_orig(),
+                X64GateState::Stock,
+                CLI_GATE_X64_VALIDATE_FIX_AT,
+                cli_x64_validate_branches_share_target,
+            ),
+            (
+                regex_cli_x64_validate_patched(),
+                X64GateState::Patched,
+                CLI_GATE_X64_VALIDATE_FIX_AT,
+                cli_x64_validate_branches_share_target,
+            ),
         ] {
             for m in pattern.find_iter(bytes) {
-                if state != X64GateState::Legacy && !cli_x64_branches_share_target(m.as_bytes()) {
+                if state != X64GateState::Legacy && !branches_share_target(m.as_bytes()) {
+                    // The 1.5.28 validate shape also occurs as a different
+                    // check with distinct branch targets; that is not a gate,
+                    // keep scanning instead of rejecting the whole file.
+                    if fix_at == CLI_GATE_X64_VALIDATE_FIX_AT {
+                        continue;
+                    }
                     return Err("Переходы agy x64 ведут в разные адреса; файл не изменён".into());
                 }
-                gates.push((start + m.start(), state));
+                gates.push(X64Gate {
+                    offset: start + m.start(),
+                    state,
+                    fix_at,
+                });
             }
         }
     }
-    gates.sort_unstable_by_key(|(offset, _)| *offset);
-    if !(1..=2).contains(&gates.len()) || gates.windows(2).any(|pair| pair[0].0 + 19 > pair[1].0) {
+    gates.sort_unstable_by_key(|gate| gate.offset);
+    let unsupported_profile = if gates
+        .iter()
+        .any(|gate| gate.fix_at == CLI_GATE_X64_VALIDATE_FIX_AT)
+    {
+        "agy-x64-validate-v5"
+    } else {
+        "agy-x64-long-v2"
+    };
+    if !(1..=2).contains(&gates.len())
+        || gates
+            .windows(2)
+            .any(|pair| pair[0].offset + 19 > pair[1].offset)
+    {
         return Err(format!(
-            "Версия не поддерживается профилем agy-x64-long-v2: совпадений {}. SHA-256 {DIGEST_PLACEHOLDER}",
+            "Версия не поддерживается профилем {unsupported_profile}: совпадений {}. SHA-256 {DIGEST_PLACEHOLDER}",
             gates.len(),
         ));
     }
@@ -276,8 +347,8 @@ fn x64_cli_gates_in(file: &object::File<'_>, data: &[u8]) -> Result<Option<X64Ga
 fn x64_backend_cli_gate_in(
     file: &object::File<'_>,
     data: &[u8],
-    diagnostic_gates: &[(usize, X64GateState)],
-) -> Result<Option<(usize, X64GateState)>, String> {
+    diagnostic_gates: &X64Gates,
+) -> Result<Option<X64Gate>, String> {
     if file.architecture() != Architecture::X86_64 {
         return Ok(None);
     }
@@ -323,15 +394,19 @@ fn x64_backend_cli_gate_in(
                 let helper_file = start + helper as usize;
                 if diagnostic_gates.len() != 1
                     || !(helper_file..=helper_file + MAX_HELPER_PROLOGUE)
-                        .contains(&diagnostic_gates[0].0)
-                    || diagnostic_gates[0].0 + GATE_LEN > start + bytes.len()
+                        .contains(&diagnostic_gates[0].offset)
+                    || diagnostic_gates[0].offset + GATE_LEN > start + bytes.len()
                 {
                     return Err(
                         "Вызов agy x64 backend не ведёт в проверенную диагностическую функцию"
                             .into(),
                     );
                 }
-                found = Some((start + m.start() + ERROR_GUARD_LEN, state));
+                found = Some(X64Gate {
+                    offset: start + m.start() + ERROR_GUARD_LEN,
+                    state,
+                    fix_at: CLI_GATE_X64_LONG_FIX_AT,
+                });
             }
         }
     }
@@ -353,7 +428,7 @@ fn plan_x64_cli<'a>(
     if backend_gate.is_some()
         && diagnostic_gates
             .iter()
-            .any(|(_, state)| *state != X64GateState::Stock)
+            .any(|gate| gate.state != X64GateState::Stock)
     {
         return Err(
             "Обнаружен патч диагностической функции agy x64; необходим проверенный исходный backup"
@@ -361,28 +436,40 @@ fn plan_x64_cli<'a>(
         );
     }
     let gates = backend_gate.map_or(diagnostic_gates, |gate| vec![gate]);
-    if gates.iter().any(|(_, state)| {
+    if gates.iter().any(|gate| {
         if legacy_cli {
-            *state == X64GateState::Patched
+            gate.state == X64GateState::Patched
         } else {
-            *state == X64GateState::Legacy
+            gate.state == X64GateState::Legacy
         }
     }) {
         return Err("Обнаружен старый или смешанный патч agy-x64-long-v1; необходим проверенный исходный backup".into());
     }
+    let validate_gates = gates
+        .iter()
+        .any(|gate| gate.fix_at == CLI_GATE_X64_VALIDATE_FIX_AT);
+    if legacy_cli && validate_gates {
+        return Err(
+            "Legacy-миграция agy-x64-long-v1 не применима к гейту agy 1.5.28; установите актуальную версию обхода"
+                .into(),
+        );
+    }
     let mut output = Cow::Borrowed(data);
     let mut changes = 0;
-    for (offset, state) in &gates {
-        if *state == X64GateState::Stock {
+    for gate in &gates {
+        if gate.state == X64GateState::Stock {
             let (fix, at) = if legacy_cli {
                 (CLI_GATE_X64_LONG_V1_FIX, 0)
+            } else if validate_gates {
+                (CLI_GATE_X64_VALIDATE_FIX, CLI_GATE_X64_VALIDATE_FIX_AT)
             } else {
                 (CLI_GATE_X64_LONG_FIX, CLI_GATE_X64_LONG_FIX_AT)
             };
             // The gate edit cannot create or remove a manager-gate match (their
             // fixed bytes never overlap), so counting can skip it.
             if mode == Mode::Apply {
-                output.to_mut()[offset + at..offset + at + fix.len()].copy_from_slice(fix);
+                output.to_mut()[gate.offset + at..gate.offset + at + fix.len()]
+                    .copy_from_slice(fix);
             }
             changes += 1;
         }
@@ -392,7 +479,10 @@ fn plan_x64_cli<'a>(
     // New IDEs run agy --hub, which also uses PersonalAuthValidator.Validate.
     // Older CLI builds may lack this gate. Keep the legacy planner byte-exact
     // for backup migration, and include both gates in the current transaction.
-    if !legacy_cli {
+    // In the 1.5.28 validate profile the mgr-form site IS the login gate, so
+    // the separate hub pass would double-count it (stock bytes still match the
+    // manager regex in Count mode after the gate edit is skipped).
+    if !legacy_cli && !validate_gates {
         for section in file.sections().filter(|s| s.kind() == SectionKind::Text) {
             let Some((start, size)) = section.file_range() else {
                 continue;
@@ -417,6 +507,8 @@ fn plan_x64_cli<'a>(
             "agy-x64-long-v1"
         } else if backend_gate.is_some() {
             "agy-x64-backend-v4"
+        } else if validate_gates {
+            "agy-x64-validate-v5"
         } else if hub_sites > 0 {
             "agy-x64-cli-hub-v3"
         } else {
@@ -671,16 +763,12 @@ fn scan(data: &[u8], kind: TargetKind, mode: Mode) -> Scan<'_> {
             if file.architecture() == Architecture::X86_64 {
                 return match x64_cli_gates_in(&file, data) {
                     Ok(Some(gates))
-                        if gates
-                            .iter()
-                            .any(|(_, state)| *state == X64GateState::Legacy) =>
+                        if gates.iter().any(|gate| gate.state == X64GateState::Legacy) =>
                     {
                         Scan::LegacyX64V1
                     }
                     Ok(Some(gates))
-                        if gates
-                            .iter()
-                            .any(|(_, state)| *state == X64GateState::Patched)
+                        if gates.iter().any(|gate| gate.state == X64GateState::Patched)
                             && x64_backend_cli_gate_in(&file, data, &gates)
                                 .is_ok_and(|gate| gate.is_some()) =>
                     {
@@ -796,6 +884,7 @@ fn known_profile(name: &str) -> Option<&'static str> {
         "agy-x64-long-v2" => Some("agy-x64-long-v2"),
         "agy-x64-cli-hub-v3" => Some("agy-x64-cli-hub-v3"),
         "agy-x64-backend-v4" => Some("agy-x64-backend-v4"),
+        "agy-x64-validate-v5" => Some("agy-x64-validate-v5"),
         "ide-reset-tier-v1" => Some("ide-reset-tier-v1"),
         "asar-ide-reset-tier-v1" => Some("asar-ide-reset-tier-v1"),
         _ => None,
@@ -1009,12 +1098,10 @@ fn is_legacy_x64_cli(data: &[u8]) -> bool {
     };
     x64_cli_gates_in(&file, data).is_ok_and(|gates| {
         gates.is_some_and(|gates| {
-            gates
-                .iter()
-                .any(|(_, state)| *state == X64GateState::Legacy)
+            gates.iter().any(|gate| gate.state == X64GateState::Legacy)
                 || (gates
                     .iter()
-                    .any(|(_, state)| *state == X64GateState::Patched)
+                    .any(|gate| gate.state == X64GateState::Patched)
                     && x64_backend_cli_gate_in(&file, data, &gates)
                         .is_ok_and(|gate| gate.is_some()))
         })
@@ -1033,16 +1120,17 @@ fn legacy_cli_backup_matches(original: &[u8], current: &[u8]) -> bool {
             return false;
         }
         let mut expected = original.to_vec();
-        for ((stock_at, _), (current_at, state)) in stock_gates.iter().zip(current_gates) {
-            if *stock_at != current_at {
+        for (stock_gate, current_gate) in stock_gates.iter().zip(current_gates.iter()) {
+            if stock_gate.offset != current_gate.offset {
                 return false;
             }
-            let (fix, at) = match state {
+            let (fix, at) = match current_gate.state {
                 X64GateState::Stock => continue,
                 X64GateState::Legacy => (CLI_GATE_X64_LONG_V1_FIX, 0),
                 X64GateState::Patched => (CLI_GATE_X64_LONG_FIX, CLI_GATE_X64_LONG_FIX_AT),
             };
-            expected[current_at + at..current_at + at + fix.len()].copy_from_slice(fix);
+            expected[current_gate.offset + at..current_gate.offset + at + fix.len()]
+                .copy_from_slice(fix);
         }
         if expected == current {
             return true;
@@ -1588,7 +1676,16 @@ mod tests {
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].kind, TargetKind::AgyCli);
         let stock = fs::read(path).unwrap();
-        let hub = plan_binary(&stock, TargetKind::LanguageServer).ok();
+        let patched = plan_binary(&stock, TargetKind::AgyCli).unwrap();
+        if let Ok(expected_profile) = std::env::var("AGY_X64_EXPECTED_PROFILE") {
+            assert_eq!(patched.profile, expected_profile);
+        }
+        // In the 1.5.28 validate profile the mgr-form site IS the login gate,
+        // so planning the CLI as a LanguageServer "hub" would double-count it.
+        let is_validate = patched.profile == "agy-x64-validate-v5";
+        let hub = (!is_validate)
+            .then(|| plan_binary(&stock, TargetKind::LanguageServer).ok())
+            .flatten();
         let hub_count = hub.as_ref().map_or(0, |p| p.changes);
         let hub_bytes = hub.as_ref().map_or(0, |p| {
             stock
@@ -1597,10 +1694,6 @@ mod tests {
                 .filter(|(a, b)| a != b)
                 .count()
         });
-        let patched = plan_binary(&stock, TargetKind::AgyCli).unwrap();
-        if let Ok(expected_profile) = std::env::var("AGY_X64_EXPECTED_PROFILE") {
-            assert_eq!(patched.profile, expected_profile);
-        }
         assert_eq!((patched.changes, patched.existing), (gates + hub_count, 0));
         let counted = plan_binary_mode(&stock, TargetKind::AgyCli, false, Mode::Count).unwrap();
         assert_eq!(
@@ -1635,35 +1728,44 @@ mod tests {
         }
         drop(repeated);
         drop(patched);
-        let legacy = plan_binary_with_cli_profile(&stock, TargetKind::AgyCli, true).unwrap();
-        assert_eq!((legacy.changes, legacy.existing), (gates, 0));
-        // Actual official Mach-O copies exercise codesigning and guarded I/O
-        // in macOS CI, with exact stock rollback after a v1 migration.
-        for migrate in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let target = FoundTarget {
-                path: dir.path().join("agy"),
-                kind: TargetKind::AgyCli,
-                name: "agy".into(),
-            };
-            fs::write(&target.path, &stock).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&target.path, fs::Permissions::from_mode(0o755)).unwrap();
+        let legacy = plan_binary_with_cli_profile(&stock, TargetKind::AgyCli, true);
+        if let Ok(legacy) = legacy {
+            assert_eq!((legacy.changes, legacy.existing), (gates, 0));
+            // Actual official Mach-O copies exercise codesigning and guarded I/O
+            // in macOS CI, with exact stock rollback after a v1 migration.
+            for migrate in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let target = FoundTarget {
+                    path: dir.path().join("agy"),
+                    kind: TargetKind::AgyCli,
+                    name: "agy".into(),
+                };
+                fs::write(&target.path, &stock).unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&target.path, fs::Permissions::from_mode(0o755)).unwrap();
+                }
+                if migrate {
+                    let signed =
+                        prepare_for_write(&target.path, legacy.data.to_vec(), target.kind).unwrap();
+                    journal::apply(&target.path, Some(&stock), &signed, "agy-x64-long-v1").unwrap();
+                }
+                assert_eq!(
+                    patch_target(&target).unwrap(),
+                    PatchOutcome::Changed(gates + hub_count)
+                );
+                assert_eq!(patch_target(&target).unwrap(), PatchOutcome::AlreadyPatched);
+                assert_eq!(restore_target(&target).unwrap(), PatchOutcome::Restored);
+                assert_eq!(fs::read(&target.path).unwrap(), stock);
             }
-            if migrate {
-                let signed =
-                    prepare_for_write(&target.path, legacy.data.to_vec(), target.kind).unwrap();
-                journal::apply(&target.path, Some(&stock), &signed, "agy-x64-long-v1").unwrap();
-            }
-            assert_eq!(
-                patch_target(&target).unwrap(),
-                PatchOutcome::Changed(gates + hub_count)
+        } else {
+            // The 1.5.28 validate gate has no v1 migration path.
+            assert!(
+                plan_binary_with_cli_profile(&stock, TargetKind::AgyCli, true)
+                    .err()
+                    .is_some_and(|error| error.contains("Legacy-миграция"))
             );
-            assert_eq!(patch_target(&target).unwrap(), PatchOutcome::AlreadyPatched);
-            assert_eq!(restore_target(&target).unwrap(), PatchOutcome::Restored);
-            assert_eq!(fs::read(&target.path).unwrap(), stock);
         }
     }
 

@@ -75,11 +75,14 @@ pub fn from_config(config: &config::Config) -> Result<Vec<Provider>, String> {
         transport: Transport::Doh(p.clone()),
     }));
     providers.retain(|p| !config.disabled_providers.contains(&p.name));
-    // dns-ai leads by default, including when an old config lists only UDP
-    // providers. An explicit position for dns-ai remains the user's choice.
-    let explicit_lead = config.provider_order.iter().any(|name| name == "dns-ai.ru");
+    // cloudflare leads by default, including when an old config lists only UDP
+    // providers. An explicit position for cloudflare remains the user's choice.
+    let explicit_lead = config
+        .provider_order
+        .iter()
+        .any(|name| name == "cloudflare-dns.com");
     providers.sort_by_key(|p| {
-        if !explicit_lead && p.name == "dns-ai.ru" {
+        if !explicit_lead && p.name == "cloudflare-dns.com" {
             return 0;
         }
         config
@@ -255,19 +258,29 @@ mod tests {
             name: "custom".into(),
             addresses: vec!["192.0.2.1".parse().unwrap()],
         });
-        c.disabled_providers = vec!["eu.geohide.ru".into()];
-        c.provider_order = vec!["dns-ai.ru".into(), "custom".into()];
+        c.disabled_providers = vec!["dns.quad9.net".into()];
+        c.provider_order = vec!["dns.comss.one".into(), "custom".into()];
         let pool = from_config(&c).unwrap();
+        let mut expected: Vec<&str> = vec!["cloudflare-dns.com", "dns.comss.one", "custom"];
+        let defaults = config::Config::default();
+        let rest: Vec<&str> = defaults
+            .doh
+            .iter()
+            .map(|p| p.name.as_str())
+            .filter(|name| !expected.contains(name) && *name != "dns.quad9.net")
+            .collect();
+        expected.extend(rest);
         assert_eq!(
             pool.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
-            ["dns-ai.ru", "custom"]
+            expected
         );
         assert!(
             pool[0].udp_addresses().is_empty(),
             "DoH bootstrap is never a UDP nameserver"
         );
+        let custom = pool.iter().find(|p| p.name == "custom").unwrap();
         assert_eq!(
-            pool[1].udp_addresses(),
+            custom.udp_addresses(),
             ["192.0.2.1".parse::<Ipv4Addr>().unwrap()]
         );
         c.provider_order.push("missing".into());
@@ -285,7 +298,7 @@ mod tests {
             .map(|p| p.name.clone())
             .collect();
         assert!(from_config(&c).is_err());
-        c.disabled_providers.retain(|name| name != "dns-ai.ru");
+        c.disabled_providers.retain(|name| name != "cloudflare-dns.com");
         let pool = from_config(&c).unwrap();
         assert_eq!(pool.len(), 1);
         assert_eq!(pool[0].kind(), "doh");

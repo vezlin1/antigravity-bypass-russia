@@ -777,6 +777,11 @@ mod tests {
     #[test]
     fn geohide_proxy_seeds_follow_its_doh_endpoint_independently_of_udp() {
         let mut config = super::super::config::Config::default();
+        config.doh[0] = super::super::config::DohProvider {
+            name: "eu.geohide.ru".into(),
+            url: GEOHIDE_EU_DOH.into(),
+            bootstrap: vec!["5.175.161.3".parse().unwrap()],
+        };
         let pool = resolver_pool::from_config(&config).unwrap();
         assert!(pool
             .iter()

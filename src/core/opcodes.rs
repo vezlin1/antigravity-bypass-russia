@@ -41,6 +41,17 @@ pub const CLI_GATE_X64_LONG_V1_PATCHED_REGEX: &str =
     r"(?s-u)\x48\x85\xc0\x90\x90\x90\x90\x90\x90\x80\x78\x08\x00\x0f\x85....";
 pub const CLI_GATE_X64_LONG_V1_FIX: &[u8] = b"\x48\x85\xc0\x90\x90\x90\x90\x90\x90";
 
+/// agy 1.5.28 recompiled the Validate gate: `test rbx,rbx; jne rel8;`
+/// `cmp byte [rax+8],0; je rel8`, both branches sharing the epilogue.
+/// Nop only the flag comparison; ZF from `test rbx,rbx` then skips the
+/// ineligible path without writing to the authentication result.
+pub const CLI_GATE_X64_VALIDATE_ORIG_REGEX: &str =
+    r"(?s-u)\x48\x85\xdb\x75.\x80\x78\x08\x00\x74.";
+pub const CLI_GATE_X64_VALIDATE_PATCHED_REGEX: &str =
+    r"(?s-u)\x48\x85\xdb\x75.\x90\x90\x90\x90\x74.";
+pub const CLI_GATE_X64_VALIDATE_FIX: &[u8] = b"\x90\x90\x90\x90";
+pub const CLI_GATE_X64_VALIDATE_FIX_AT: usize = 5;
+
 #[inline]
 pub fn regex_mgr_x64_orig() -> &'static BytesRegex {
     static RE: OnceLock<BytesRegex> = OnceLock::new();
@@ -95,6 +106,16 @@ pub fn regex_cli_x64_backend_patched() -> &'static BytesRegex {
 pub fn regex_cli_x64_long_v1_patched() -> &'static BytesRegex {
     static RE: OnceLock<BytesRegex> = OnceLock::new();
     RE.get_or_init(|| BytesRegex::new(CLI_GATE_X64_LONG_V1_PATCHED_REGEX).expect("Valid regex"))
+}
+#[inline]
+pub fn regex_cli_x64_validate_orig() -> &'static BytesRegex {
+    static RE: OnceLock<BytesRegex> = OnceLock::new();
+    RE.get_or_init(|| BytesRegex::new(CLI_GATE_X64_VALIDATE_ORIG_REGEX).expect("Valid regex"))
+}
+#[inline]
+pub fn regex_cli_x64_validate_patched() -> &'static BytesRegex {
+    static RE: OnceLock<BytesRegex> = OnceLock::new();
+    RE.get_or_init(|| BytesRegex::new(CLI_GATE_X64_VALIDATE_PATCHED_REGEX).expect("Valid regex"))
 }
 #[inline]
 pub fn regex_ide_js_patched() -> &'static StrRegex {
