@@ -277,7 +277,12 @@ fn timestamp(line: &str, now: i64, offset: time::UtcOffset) -> Option<(i64, &str
             &line[c.get(0)?.end()..],
         ));
     }
-    let go = GO.get_or_init(|| regex::Regex::new(r"^[IWEF]([0-9]{2})([0-9]{2}) ([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]+)?[ \t]+[0-9]+[ \t]+[^[ \t]\]]+\.go:[0-9]+\][ \t]*").unwrap());
+    let go = GO.get_or_init(|| {
+        regex::Regex::new(
+            r"^(?:ERROR: logging before (?:google\.Init|flag\.Parse): )?[IWEF]([0-9]{2})([0-9]{2}) ([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]+)?[ \t]+[0-9]+[ \t]+[^[ \t]\]]+\.go:[0-9]+\][ \t]*",
+        )
+        .unwrap()
+    });
     let c = go.captures(line)?;
     let year = time::OffsetDateTime::from_unix_timestamp(now)
         .ok()?
@@ -897,5 +902,78 @@ mod tests {
             DIAGNOSTIC_FRESH_SECONDS,
         );
         assert_eq!(expired.state, State::NoRecentEvents);
+    }
+
+    #[test]
+    fn parses_antigravity_2_39_glog_prefix_without_leaking_error_token() {
+        let parse = |s: &str| event(s, now(), time::UtcOffset::UTC).map(|e| e.state);
+
+        // Antigravity 2.39.0 emits `ERROR: logging before google.Init: ` (or `flag.Parse: `)
+        // before every glog line in language_server.log. The prefix must be stripped before
+        // message classification so healthy lines never trip `error` -> `RequestFailed`.
+        for ok_stream in [
+            "ERROR: logging before google.Init: I0926 11:59:00.902456 47195 http_helpers.go:817] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse ResponseID: resp-123",
+            "ERROR: logging before flag.Parse: I0926 11:59:01.123456 47195 http_helpers.go:817] StreamGenerateContent ResponseID: resp-456",
+        ] {
+            let (_, message) = timestamp(ok_stream, now(), time::UtcOffset::UTC).unwrap();
+            assert!(!message.contains("ERROR:"), "prefix leaked into message: {message}");
+            assert_eq!(parse(ok_stream), Some(State::StreamStarted), "{ok_stream}");
+        }
+
+        // Healthy RPC info lines with the glog prefix must NOT falsely classify as RequestFailed.
+        for neutral in [
+            "ERROR: logging before google.Init: I0926 11:59:00.100000 47195 cascade.go:42] Cascade: starting session",
+            "ERROR: logging before flag.Parse: I0926 11:59:00.200000 47195 server.go:10] language server ready",
+        ] {
+            assert_eq!(parse(neutral), None, "{neutral}");
+        }
+
+        // Every error state with the glog prefix must still be recognized cleanly.
+        assert_eq!(
+            parse("ERROR: logging before google.Init: E0926 11:59:00.994766 47195 errorreport.go:307] agent executor error: generating and executing: FAILED_PRECONDITION (code 400): User location is not supported for the API use."),
+            Some(State::RegionBlocked)
+        );
+        assert_eq!(
+            parse("ERROR: logging before google.Init: E0926 11:59:00.500000 47195 cascade.go:99] Cascade: You do not have a valid license of this product (#3501)"),
+            Some(State::LicenseRequired)
+        );
+        assert_eq!(
+            parse("ERROR: logging before google.Init: E0926 11:59:00.500000 47195 client.go:50] StreamGenerateContent error: verify your account"),
+            Some(State::VerificationRequired)
+        );
+        assert_eq!(
+            parse("ERROR: logging before google.Init: E0926 11:59:00.500000 47195 client.go:50] Post \"https://oauth2.googleapis.com/token\": proxyconnect tcp: dial tcp 127.0.0.1:53129: connect: connection refused"),
+            Some(State::DeadLocalProxy)
+        );
+        assert_eq!(
+            parse("ERROR: logging before google.Init: W0926 11:59:00.500000 47195 client.go:50] StreamGenerateContent failed: quota exceeded"),
+            Some(State::RateLimited)
+        );
+        assert_eq!(
+            parse("ERROR: logging before google.Init: E0926 11:59:00.500000 47195 cascade.go:80] Cascade failed: unexpected EOF"),
+            Some(State::RequestFailed)
+        );
+
+        // End-to-end file scan with Antigravity 2.39.0 prefixed language_server.log.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("language_server.log");
+        fs::write(
+            &path,
+            concat!(
+                "ERROR: logging before google.Init: I0926 11:58:00.100000 47195 cascade.go:10] Cascade: initializing\n",
+                "ERROR: logging before google.Init: I0926 11:59:00.902456 47195 http_helpers.go:817] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse ResponseID: secret-resp\n",
+            ),
+        )
+        .unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(now() as u64))
+            .unwrap();
+        let obs = scan(&[dir.path().into()], now(), time::UtcOffset::UTC);
+        assert_eq!(obs.state, State::StreamStarted);
+        assert!(obs.last_failure.is_none());
+        assert_eq!(obs.files_checked, 1);
     }
 }

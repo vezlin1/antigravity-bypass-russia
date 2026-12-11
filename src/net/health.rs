@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 pub const PROBE_BUDGET: Duration = Duration::from_millis(4500);
 pub const PROBE_RETRY_BUDGET: Duration = Duration::from_millis(8000);
-const HTTP_HEADER_LIMIT: usize = 16 * 1024;
+const HTTP_HEADER_LIMIT: usize = 64 * 1024;
 #[cfg(windows)]
 const BROWSER_HEADER_LIMIT: usize = 64 * 1024;
 
@@ -30,6 +30,7 @@ fn probe_with_connector(
         deadline,
         connector,
         HTTP_HEADER_LIMIT,
+        b"\r\n",
     )?;
     let status = parse_http_status(&header)?;
     if status < 500 {
@@ -54,6 +55,7 @@ pub(super) fn probe_browser_connected(
         deadline,
         &connector,
         BROWSER_HEADER_LIMIT,
+        b"\r\n\r\n",
     )?;
     let status = parse_http_status(&header)?;
     if !(200..400).contains(&status) {
@@ -127,6 +129,7 @@ fn probe_response(
     deadline: Instant,
     connector: &TlsConnector,
     header_limit: usize,
+    terminator: &[u8],
 ) -> Result<Vec<u8>, String> {
     if Instant::now() >= deadline {
         return Err("TLS: общий срок проверки истёк".into());
@@ -166,6 +169,7 @@ fn probe_response(
     // Incremental parsing also enforces the total deadline for a trickling peer.
     let mut header = Vec::new();
     let mut buffer = [0u8; 1024];
+    let overlap = terminator.len().saturating_sub(1);
     while header.len() < header_limit {
         if Instant::now() >= deadline {
             return Err("HTTP header: timeout".into());
@@ -174,10 +178,10 @@ fn probe_response(
         match tls.read(&mut buffer[..remaining]) {
             Ok(0) => return Err("HTTP header: EOF".into()),
             Ok(bytes) => {
-                let start = header.len().saturating_sub(3);
+                let start = header.len().saturating_sub(overlap);
                 header.extend_from_slice(&buffer[..bytes]);
-                if let Some(end) = memchr::memmem::find(&header[start..], b"\r\n\r\n") {
-                    header.truncate(start + end + 4);
+                if let Some(end) = memchr::memmem::find(&header[start..], terminator) {
+                    header.truncate(start + end + terminator.len());
                     return Ok(header);
                 }
             }
@@ -705,7 +709,9 @@ pub(crate) mod tests {
                 if tls.write_all(chunk).and_then(|_| tls.flush()).is_err() {
                     break;
                 }
-                std::thread::sleep(delay);
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
             }
         });
         (addr, handle)
@@ -741,7 +747,7 @@ pub(crate) mod tests {
         .is_err());
         server.join().unwrap();
         let (addr, server) = self::server(
-            b"HTTP/1.1 200 OK\r\nLong: header-value\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK-Slow-Trickling-Status-Line\r\nLong: header-value\r\n\r\n".to_vec(),
             Duration::from_millis(70),
         );
         let start = Instant::now();
@@ -869,5 +875,46 @@ pub(crate) mod tests {
         assert_eq!(reports[1].http_status, Some(401));
         assert!(reports[1].error.is_none());
         assert!(reports[2].error.as_deref().unwrap().contains("untrusted"));
+    }
+
+    #[test]
+    fn probe_succeeds_with_large_gemini_csp_headers_over_28_kib() {
+        let cert = native_tls::Certificate::from_der(&identity().0).unwrap();
+        let trusted = TlsConnector::builder()
+            .add_root_certificate(cert)
+            .build()
+            .unwrap();
+
+        // Simulate gemini.google.com returning >28 KiB of Content-Security-Policy headers.
+        let mut reply = b"HTTP/1.1 200 OK\r\nContent-Security-Policy: ".to_vec();
+        reply.extend(std::iter::repeat_n(b'a', 30 * 1024));
+        reply.extend_from_slice(b"\r\nX-Extra: ok\r\n\r\n");
+        assert!(reply.len() > 28 * 1024);
+
+        let (addr, server) = self::server(reply.clone(), Duration::ZERO);
+        let status = probe_with_connector(
+            TcpStream::connect(addr).unwrap(),
+            "localhost",
+            Instant::now() + Duration::from_secs(3),
+            &trusted,
+        )
+        .expect("probe_with_connector should stop after the status line and ignore >28 KiB CSP");
+        assert_eq!(status, 200);
+        server.join().unwrap();
+
+        // Even full-header reading (used by browser probes) handles >28 KiB up to 64 KiB.
+        let (addr, server) = self::server(reply, Duration::ZERO);
+        let full = probe_response(
+            TcpStream::connect(addr).unwrap(),
+            "localhost",
+            "GET /",
+            Instant::now() + Duration::from_secs(3),
+            &trusted,
+            HTTP_HEADER_LIMIT,
+            b"\r\n\r\n",
+        )
+        .expect("64 KiB header limit should accept >28 KiB headers");
+        assert_eq!(parse_http_status(&full).unwrap(), 200);
+        server.join().unwrap();
     }
 }
