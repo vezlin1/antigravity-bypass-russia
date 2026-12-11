@@ -169,7 +169,7 @@ def main():
             if sys.platform != "darwin" or platform.startswith("darwin"):
                 checks.append((
                     check_distribution,
-                    (root, temporary, args.target, platform, manifest, "agy-x64-backend-v4"),
+                    (root, temporary, args.target, platform, manifest, "agy-x64-validate-v5"),
                 ))
 
         if args.parallel and (os.cpu_count() or 1) >= 2 and "AGY_X64_PATCH_OUTPUT" not in os.environ:
