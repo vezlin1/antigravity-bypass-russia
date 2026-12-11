@@ -919,9 +919,7 @@ fn apply_dns_rules_with(
                         active_listen_ip,
                         Duration::from_millis(350),
                     )
-                    .is_some_and(|addrs| {
-                        addrs.contains(&std::net::IpAddr::V4(FOREIGN_AG_DNS_ANSWER))
-                    });
+                    .is_some_and(|addrs| has_foreign_ag_dns_answer(&addrs));
                     let summary = Port53Preflight {
                         selected_listen_ip: None,
                         switched_from_default: false,
@@ -973,9 +971,7 @@ fn apply_dns_rules_with(
                         active_listen_ip,
                         Duration::from_millis(350),
                     )
-                    .is_some_and(|addrs| {
-                        addrs.contains(&std::net::IpAddr::V4(FOREIGN_AG_DNS_ANSWER))
-                    });
+                    .is_some_and(|addrs| has_foreign_ag_dns_answer(&addrs));
                     let summary = Port53Preflight {
                         selected_listen_ip: None,
                         switched_from_default: false,
@@ -995,24 +991,18 @@ fn apply_dns_rules_with(
             let answers = relay_answers(skip_primary, |host| {
                 relay_returns_address_on(active_listen_ip, host, Duration::from_secs(5))
             });
-            browser_missing = answers.browser_missing;
-            if !answers.agent_missing.is_empty() {
+            let result = check_relay_answers(&answers, || {
                 #[cfg(windows)]
-                if matches!(relay::local_dns_available(), Ok(false)) {
-                    return Err("Локальный UDP-порт 53 недоступен даже для тестового пакета".into());
+                {
+                    matches!(relay::local_dns_available(), Ok(false))
                 }
-                return Err(format!(
-                    "Релей не вернул пригодный A-ответ для Agent ({})",
-                    answers.agent_missing.join(", ")
-                ));
-            }
-            if previously_healthy && !browser_missing.is_empty() {
-                return Err(format!(
-                    "Релей не вернул пригодный A-ответ для браузерных доменов ({})",
-                    browser_missing.join(", ")
-                ));
-            }
-            Ok(())
+                #[cfg(not(windows))]
+                {
+                    false
+                }
+            });
+            browser_missing = answers.browser_missing;
+            result
         });
         let fallback_supported =
             cfg!(windows) || (cfg!(target_os = "macos") && !udp_ips.is_empty());
@@ -1415,6 +1405,26 @@ struct RelayAnswers {
     browser_missing: Vec<&'static str>,
 }
 
+/// Validates relay startup A-answers. Missing Agent hosts always fail startup
+/// (triggering rollback on upgrades), while missing browser-only canaries
+/// (`SUBSTITUTION_CANARIES`) degrade cleanly to `browser_dns_confirmed = false`
+/// on both fresh installs and upgrades.
+fn check_relay_answers(
+    answers: &RelayAnswers,
+    local_dns_unavailable: impl FnOnce() -> bool,
+) -> Result<(), String> {
+    if !answers.agent_missing.is_empty() {
+        if local_dns_unavailable() {
+            return Err("Локальный UDP-порт 53 недоступен даже для тестового пакета".into());
+        }
+        return Err(format!(
+            "Релей не вернул пригодный A-ответ для Agent ({})",
+            answers.agent_missing.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 fn relay_answers(skip_primary: bool, probe: impl Fn(&str) -> bool + Sync) -> RelayAnswers {
     let agent: Vec<_> = NRPT_AGENT
         .iter()
@@ -1511,8 +1521,19 @@ fn is_hosts_access_denied(error: &str) -> bool {
 }
 
 /// Synthetic loopback IP returned by a competing `ag_dns.exe` fork
-/// (`127.'A'.'G'.1` = `127.65.71.1`, seen in #92 and #98).
+/// (`127.'A'.'G'.1` = `127.65.71.1`, seen in #92, #98, and #138).
 pub const FOREIGN_AG_DNS_ANSWER: std::net::Ipv4Addr = std::net::Ipv4Addr::new(127, 65, 71, 1);
+
+/// Returns `true` for any IPv4 address in `127.65.71.0/24` (`127.'A'.'G'.*`, e.g.
+/// `127.65.71.1`, `.2`, `.3`) used by competing `ag_dns.exe` forks (#92, #98, #138).
+pub fn is_foreign_ag_dns_ip(ip: std::net::IpAddr) -> bool {
+    matches!(ip, std::net::IpAddr::V4(v4) if matches!(v4.octets(), [127, 65, 71, _]))
+}
+
+/// Returns `true` if any decoded DNS answer belongs to the foreign `127.65.71.0/24` range.
+pub fn has_foreign_ag_dns_answer(addrs: &[std::net::IpAddr]) -> bool {
+    addrs.iter().copied().any(is_foreign_ag_dns_ip)
+}
 
 /// Result of the fast port-53 preflight check performed before route discovery.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1542,7 +1563,7 @@ impl Port53Preflight {
         }
         if self.foreign_127_65_71_1_detected {
             parts.push(
-                "Обнаружен сторонний обход Antigravity (ответ 127.65.71.1 на порту 53) — остановите или удалите его перед настройкой"
+                "Обнаружен сторонний обход Antigravity (ответ из 127.65.71.0/24, например 127.65.71.1, на порту 53) — остановите или удалите его перед настройкой"
                     .into(),
             );
         }
@@ -1576,7 +1597,7 @@ impl Port53Preflight {
             details.push(labels.join(", "));
         }
         if self.foreign_127_65_71_1_detected {
-            details.push("сторонний DNS ответил 127.65.71.1".into());
+            details.push("сторонний DNS ответил из 127.65.71.0/24 (127.65.71.1)".into());
         }
         if details.is_empty() {
             format!(
@@ -1746,7 +1767,7 @@ pub fn preflight_port_53() -> Port53Preflight {
 
     let foreign_127_65_71_1_detected = if default_blocked {
         probe_foreign_dns_answers(default_ip, Duration::from_millis(350))
-            .is_some_and(|addrs| addrs.contains(&std::net::IpAddr::V4(FOREIGN_AG_DNS_ANSWER)))
+            .is_some_and(|addrs| has_foreign_ag_dns_answer(&addrs))
     } else {
         false
     };
@@ -1955,6 +1976,67 @@ mod startup_tests {
         });
         assert!(status.agent_missing.is_empty());
         assert!(status.browser_missing.is_empty());
+    }
+
+    #[test]
+    fn upgrade_degrades_cleanly_on_browser_only_canary_miss_but_rolls_back_on_agent_miss() {
+        let browser_only_miss = relay_answers(false, |host| host != "aistudio.google.com");
+        assert!(browser_only_miss.agent_missing.is_empty());
+        assert_eq!(browser_only_miss.browser_missing, ["aistudio.google.com"]);
+
+        // On upgrade (previously_healthy = true), missing only browser canaries must NOT
+        // trigger a hard error/rollback; it degrades cleanly to browser_dns_confirmed = false.
+        let startup = check_relay_answers(&browser_only_miss, || false);
+        let relay_error = relay_update::allow_relay_fallback(startup, true, true)
+            .expect("browser-only canary miss must not roll back a healthy upgrade");
+        assert!(relay_error.is_none());
+        let relay_ok = relay_error.is_none();
+        let browser_dns_confirmed = relay_ok && browser_only_miss.browser_missing.is_empty();
+        assert!(!browser_dns_confirmed);
+
+        // Missing any NRPT_AGENT host MUST still fail startup and roll back on upgrade.
+        let agent_miss = relay_answers(false, |host| host != provider::DAILY_CLOUD_CODE);
+        let startup = check_relay_answers(&agent_miss, || false);
+        let err = relay_update::allow_relay_fallback(startup, true, true)
+            .expect_err("agent miss must still fail and roll back on upgrade");
+        assert!(err.contains(provider::DAILY_CLOUD_CODE), "{err}");
+
+        // Port 53 unavailable still reports the specific local UDP-53 message.
+        let err = check_relay_answers(&agent_miss, || true).unwrap_err();
+        assert!(err.contains("UDP-порт 53"), "{err}");
+    }
+
+    #[test]
+    fn foreign_ag_dns_detects_full_127_65_71_slash_24_and_rejects_our_loopback_pool() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+        for last_octet in [0u8, 1, 2, 3, 42, 255] {
+            let ip = IpAddr::V4(Ipv4Addr::new(127, 65, 71, last_octet));
+            assert!(is_foreign_ag_dns_ip(ip), "expected {ip} to be foreign");
+            assert!(
+                has_foreign_ag_dns_answer(&[ip]),
+                "expected answer {ip} to trigger foreign detection"
+            );
+        }
+
+        // Our relay loopback pool (127.0.0.53..=127.0.0.59), 127.0.0.1, other 127.x, and IPv6
+        // must NOT be matched as 127.65.71.0/24.
+        for ip_str in relay::LOOPBACK_POOL_RANGE
+            .iter()
+            .copied()
+            .chain(["127.0.0.1", "127.65.70.1", "127.65.72.1", "45.131.64.204"])
+        {
+            let ip: IpAddr = ip_str.parse().unwrap();
+            assert!(
+                !is_foreign_ag_dns_ip(ip),
+                "did not expect {ip} to match 127.65.71.0/24"
+            );
+        }
+        assert!(!is_foreign_ag_dns_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(!has_foreign_ag_dns_answer(&[
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 53)),
+            IpAddr::V4(Ipv4Addr::new(45, 131, 64, 204)),
+        ]));
     }
 
     #[test]

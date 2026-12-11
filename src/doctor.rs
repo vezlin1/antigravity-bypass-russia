@@ -194,7 +194,7 @@ impl FixAction {
             } => {
                 let who = if owners.is_empty() {
                     if *foreign_127_65_71_1 {
-                        "сторонний обход (ответ 127.65.71.1)".to_owned()
+                        "сторонний обход (ответ 127.65.71.0/24)".to_owned()
                     } else {
                         "сторонний DNS-процесс".to_owned()
                     }
@@ -374,6 +374,20 @@ fn extract_effective_dns_rules(system_network: &Value) -> Vec<&Value> {
     Vec::new()
 }
 
+fn is_our_relay_dns_ip(ip: IpAddr, os: &str) -> bool {
+    let IpAddr::V4(v4) = ip else {
+        return false;
+    };
+    let text = v4.to_string();
+    if !net::relay::is_relay_listen_ip(&text) {
+        return false;
+    }
+    // `127.0.0.1` is only our listen address on macOS; on Windows/Linux our
+    // relay uses `127.0.0.53..=127.0.0.59`, so `127.0.0.1` in NRPT belongs to
+    // a foreign local DNS/proxy (#138).
+    os.eq_ignore_ascii_case("macos") || v4 != std::net::Ipv4Addr::LOCALHOST
+}
+
 fn is_google_namespace(ns: &str) -> bool {
     let trimmed = ns.trim().trim_start_matches('.').to_ascii_lowercase();
     trimmed == "googleapis.com"
@@ -441,7 +455,7 @@ pub fn analyze(report: &Value) -> DoctorReport {
             .flatten()
             .filter_map(Value::as_str)
             .filter_map(|s| s.parse::<IpAddr>().ok())
-            .any(|ip| ip.is_loopback())
+            .any(|ip| is_our_relay_dns_ip(ip, &os))
     });
     let bypass_active = !owned_hosts.is_empty()
         || has_our_effective_dns
@@ -525,14 +539,16 @@ pub fn analyze(report: &Value) -> DoctorReport {
         });
     }
 
-    // 4. #92 / #98 — Port 53 conflict with foreign DNS / foreign ag_dns.exe (127.65.71.1)
+    // 4. #92 / #98 / #138 — Port 53 conflict with foreign DNS / foreign ag_dns.exe (127.65.71.0/24)
     let foreign_dns_flag = service["foreign_dns_on_port_53"].as_bool() == Some(true);
     let foreign_127_65_71_1 = service["foreign_127_65_71_1_detected"].as_bool() == Some(true)
         || checks["relay_dns_port"]["answers"]
             .as_array()
             .into_iter()
             .flatten()
-            .any(|v| v.as_str() == Some("127.65.71.1"));
+            .filter_map(Value::as_str)
+            .filter_map(|s| s.parse::<IpAddr>().ok())
+            .any(net::is_foreign_ag_dns_ip);
     let foreign_ag_dns = service["foreign_ag_dns_detected"].as_bool() == Some(true);
     let last_attempt_port53 = last_attempt["first_error"]["reason"].as_str() == Some("port_53_busy");
     if service_status == "port_53_conflict"
@@ -550,7 +566,7 @@ pub fn analyze(report: &Value) -> DoctorReport {
             .collect();
         let owner_text = if owners.is_empty() {
             if foreign_127_65_71_1 {
-                "сторонний обход (ответ 127.65.71.1)".to_owned()
+                "сторонний обход (ответ 127.65.71.0/24)".to_owned()
             } else {
                 "неизвестная программа".to_owned()
             }
@@ -558,7 +574,7 @@ pub fn analyze(report: &Value) -> DoctorReport {
             owners.join(", ")
         };
         let extra = if foreign_127_65_71_1 || foreign_ag_dns {
-            " Обнаружен чужой экземпляр ag_dns.exe / другого обхода (127.65.71.1)."
+            " Обнаружен чужой экземпляр ag_dns.exe / другого обхода (127.65.71.0/24)."
         } else {
             ""
         };
@@ -739,12 +755,15 @@ pub fn analyze(report: &Value) -> DoctorReport {
         if servers.is_empty() {
             continue;
         }
-        let has_loopback = servers.iter().any(|ip| ip.is_loopback());
+        let has_our_relay = servers.iter().any(|ip| is_our_relay_dns_ip(*ip, &os));
+        let has_foreign_loopback = servers
+            .iter()
+            .any(|ip| ip.is_loopback() && !is_our_relay_dns_ip(*ip, &os));
         let has_external_v6 = servers
             .iter()
             .any(|ip| matches!(ip, IpAddr::V6(v6) if !v6.is_loopback()));
-        if !has_loopback || has_external_v6 {
-            for ip in servers.iter().filter(|ip| !ip.is_loopback()) {
+        if !has_our_relay || has_foreign_loopback || has_external_v6 {
+            for ip in servers.iter().filter(|ip| !is_our_relay_dns_ip(**ip, &os)) {
                 foreign_dns_servers.insert(ip.to_string());
             }
         }
@@ -1573,7 +1592,7 @@ fn format_port53_guidance(owners: &[String], foreign_127_65_71_1: bool) -> Vec<S
         }
         if foreign_127_65_71_1 {
             lines.push(
-                "Обнаружен ответ 127.65.71.1 — это сторонний DNS-обход на порту 53.".into(),
+                "Обнаружен ответ из 127.65.71.0/24 — это сторонний DNS-обход на порту 53.".into(),
             );
         }
         #[cfg(windows)]
@@ -2449,5 +2468,134 @@ mod tests {
             .unwrap();
         assert_eq!(f.zone, Zone::BypassBroken);
         assert_eq!(f.fix, Some(FixAction::RotateActiveRelay));
+    }
+
+    #[test]
+    fn fixture_16_issue_138_foreign_loopback_dns_flagged_and_our_pool_accepted() {
+        // Every IP in our Windows relay loopback pool (127.0.0.53..=127.0.0.59) is accepted as ours.
+        for our_ip in net::relay::LOOPBACK_POOL_RANGE {
+            let mut raw = healthy_baseline();
+            raw["checks"]["service"]["relay_listen_ip"] = json!(our_ip);
+            raw["checks"]["system_network"]["effective_dns"] = json!([
+                {"namespace": "cloudcode-pa.googleapis.com", "servers": [our_ip]},
+                {"namespace": "gemini.google.com", "servers": [our_ip]}
+            ]);
+            let report = analyze(&raw);
+            assert!(
+                report.healthy,
+                "expected our relay IP {our_ip} to be healthy, got: {:?}",
+                report.findings
+            );
+            assert!(!report
+                .findings
+                .iter()
+                .any(|f| f.id == "foreign_nrpt_or_dns_override"));
+        }
+
+        // Foreign loopback DNS (127.65.71.1, .2, .3 and Windows 127.0.0.1) in NRPT must be flagged
+        // as foreign_nrpt_or_dns_override rather than misclassified as our own relay.
+        for foreign_ip in ["127.65.71.1", "127.65.71.2", "127.65.71.3", "127.0.0.1"] {
+            let mut raw = healthy_baseline();
+            raw["checks"]["system_network"]["effective_dns"] = json!([
+                {"namespace": ".googleapis.com", "servers": [foreign_ip]},
+                {"namespace": "gemini.google.com", "servers": [foreign_ip]}
+            ]);
+            let report = analyze(&raw);
+            assert!(!report.healthy, "expected foreign loopback {foreign_ip} to fail");
+            let f = report
+                .findings
+                .iter()
+                .find(|f| f.id == "foreign_nrpt_or_dns_override")
+                .unwrap_or_else(|| panic!("missing foreign_nrpt_or_dns_override for {foreign_ip}"));
+            assert_eq!(f.zone, Zone::UserEnvironment);
+            assert!(
+                f.title_ru.contains(foreign_ip),
+                "expected {foreign_ip} in title: {}",
+                f.title_ru
+            );
+        }
+
+        // A rule mixing our relay with a foreign loopback IP must still flag the foreign IP.
+        let mut mixed = healthy_baseline();
+        mixed["checks"]["system_network"]["effective_dns"] = json!([
+            {"namespace": ".googleapis.com", "servers": ["127.0.0.53", "127.65.71.2"]}
+        ]);
+        let mixed_report = analyze(&mixed);
+        let f = mixed_report
+            .findings
+            .iter()
+            .find(|f| f.id == "foreign_nrpt_or_dns_override")
+            .unwrap();
+        assert!(f.title_ru.contains("127.65.71.2"), "{}", f.title_ru);
+        assert!(!f.title_ru.contains("127.0.0.53"), "{}", f.title_ru);
+
+        // macOS legitimately listens on 127.0.0.1, but 127.65.71.2 is still foreign there.
+        let mut mac_ok = healthy_baseline();
+        mac_ok["os"] = json!("macos");
+        mac_ok["checks"]["service"]["relay_listen_ip"] = json!("127.0.0.1");
+        mac_ok["checks"]["system_network"]["effective_dns"] = json!([
+            {"namespace": "cloudcode-pa.googleapis.com", "servers": ["127.0.0.1"]}
+        ]);
+        let mac_ok_report = analyze(&mac_ok);
+        assert!(
+            mac_ok_report.healthy,
+            "macOS 127.0.0.1 should remain healthy: {:?}",
+            mac_ok_report.findings
+        );
+
+        let mut mac_foreign = mac_ok;
+        mac_foreign["checks"]["system_network"]["effective_dns"] = json!([
+            {"namespace": "cloudcode-pa.googleapis.com", "servers": ["127.65.71.2"]}
+        ]);
+        let mac_foreign_report = analyze(&mac_foreign);
+        assert!(mac_foreign_report
+            .findings
+            .iter()
+            .any(|f| f.id == "foreign_nrpt_or_dns_override" && f.title_ru.contains("127.65.71.2")));
+
+        // relay_dns_port answers in 127.65.71.0/24 (not just .1) trigger port_53_conflict.
+        for foreign_answer in ["127.65.71.1", "127.65.71.2", "127.65.71.3"] {
+            let mut raw = healthy_baseline();
+            raw["checks"]["relay_dns_port"] = json!({
+                "status": "responding",
+                "answers": [foreign_answer]
+            });
+            let report = analyze(&raw);
+            let f = report
+                .findings
+                .iter()
+                .find(|f| f.id == "port_53_conflict")
+                .unwrap_or_else(|| panic!("missing port_53_conflict for answer {foreign_answer}"));
+            assert!(matches!(
+                f.fix,
+                Some(FixAction::GuideForeignPort53 {
+                    foreign_127_65_71_1: true,
+                    ..
+                })
+            ));
+        }
+
+        // Foreign loopback NRPT alone must NOT make doctor treat our bypass as active
+        // (e.g. when service is not_installed and hosts has no owned entries).
+        let mut only_foreign = healthy_baseline();
+        only_foreign["hosts"]["owned_entries"] = json!([]);
+        only_foreign["checks"]["service"]["status"] = json!("not_installed");
+        only_foreign["checks"]["system_network"]["effective_dns"] = json!([
+            {"namespace": "cloudcode-pa.googleapis.com", "servers": ["127.65.71.2"]}
+        ]);
+        only_foreign["checks"]["connection:cloudcode-pa.googleapis.com"]["looks_like_google"] =
+            json!(true);
+        let only_foreign_report = analyze(&only_foreign);
+        assert!(
+            !only_foreign_report
+                .findings
+                .iter()
+                .any(|f| f.id == "direct_google_connection_leak"),
+            "foreign loopback DNS must not mark bypass_active=true"
+        );
+        assert!(only_foreign_report
+            .findings
+            .iter()
+            .any(|f| f.id == "foreign_nrpt_or_dns_override" && f.title_ru.contains("127.65.71.2")));
     }
 }
