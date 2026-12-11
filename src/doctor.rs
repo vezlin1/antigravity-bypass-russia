@@ -1470,41 +1470,111 @@ pub fn render_report(report: &DoctorReport) {
     }
 }
 
-/// Prints a concise Auto-Doctor summary for `[5]` and `[7]`.
-pub fn render_compact(report: &DoctorReport) {
-    println!();
-    println!(
-        "  {}",
-        style::bold(&paint(Tone::Accent, "ИТОГ AUTO-DOCTOR"))
-    );
+fn user_friendly_finding_title(finding: &Finding) -> String {
+    match finding.id.as_str() {
+        "tun_vpn_fake_ip" => {
+            if let Some(target) = finding.title_ru.split_once(": ").map(|(_, tail)| tail) {
+                if target == "интерфейс/маршрут VPN" {
+                    "Активен VPN в режиме TUN — он перехватывает DNS".to_owned()
+                } else {
+                    format!("Активен VPN в режиме TUN — перехватывает DNS ({target})")
+                }
+            } else {
+                "Активен VPN в режиме TUN — он перехватывает DNS".to_owned()
+            }
+        }
+        "service_not_healthy" if finding.title_ru.contains("(статус: ") => {
+            "Фоновая служба обхода не отвечает".to_owned()
+        }
+        "service_not_healthy" if finding.title_ru.contains("WFP") => {
+            "Фоновая служба запущена, но локальный DNS заблокирован фаерволом или VPN".to_owned()
+        }
+        _ => finding.title_ru.clone(),
+    }
+}
+
+fn user_friendly_finding_hint(finding: &Finding) -> &str {
+    match finding.id.as_str() {
+        "tun_vpn_fake_ip" => {
+            "Если VPN зарубежный — достаточно патча файлов (пункт [2]). Иначе временно отключите VPN и повторите пункт [1]."
+        }
+        _ => &finding.action_hint_ru,
+    }
+}
+
+fn format_compact_lines(report: &DoctorReport, show_codes: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    let heading = if show_codes {
+        "ИТОГ AUTO-DOCTOR"
+    } else if report.findings.is_empty() {
+        "ИТОГ ПРОВЕРКИ"
+    } else {
+        "Рекомендации"
+    };
+    lines.push(format!("  {}", style::bold(&paint(Tone::Accent, heading))));
     if report.findings.is_empty() {
-        println!(
-            "  {} Критических проблем обхода не обнаружено.",
-            mark(Tone::Ok)
-        );
-        return;
+        let healthy_line = if show_codes {
+            "Критических проблем обхода не обнаружено."
+        } else {
+            "Проблем не найдено."
+        };
+        lines.push(format!("  {} {healthy_line}", mark(Tone::Ok)));
+        return lines;
     }
     for finding in report.findings.iter().take(4) {
         let tone = finding.severity.tone();
-        println!(
-            "  {} {} {}",
-            mark(tone),
-            finding.title_ru,
-            paint(Tone::Muted, &format!("[{}]", finding.id))
-        );
-        println!("    {} {}", paint(Tone::Accent, "Совет:"), finding.action_hint_ru);
+        if show_codes {
+            lines.push(format!(
+                "  {} {} {}",
+                mark(tone),
+                finding.title_ru,
+                paint(Tone::Muted, &format!("[{}]", finding.id))
+            ));
+            lines.push(format!(
+                "    {} {}",
+                paint(Tone::Accent, "Совет:"),
+                finding.action_hint_ru
+            ));
+        } else {
+            lines.push(format!(
+                "  {} {}",
+                mark(tone),
+                user_friendly_finding_title(finding)
+            ));
+            lines.push(format!(
+                "    {} {}",
+                paint(Tone::Accent, "Совет:"),
+                user_friendly_finding_hint(finding)
+            ));
+        }
     }
     if report.findings.len() > 4 {
-        println!(
-            "  {}",
-            paint(
-                Tone::Muted,
-                &format!(
-                    "… и ещё {} замечаний (подробнее: команда `doctor`).",
-                    report.findings.len() - 4
-                )
-            )
-        );
+        let more = report.findings.len() - 4;
+        let suffix = if show_codes {
+            format!("… и ещё {more} замечаний (подробнее: команда `doctor`).")
+        } else {
+            format!("… и ещё {more} замечаний (подробнее: пункт [7] или команда `doctor`).")
+        };
+        lines.push(format!("  {}", paint(Tone::Muted, &suffix)));
+    }
+    lines
+}
+
+/// Prints a concise Auto-Doctor summary with machine `[id]` codes for `[7]` / `report`.
+pub fn render_compact(report: &DoctorReport) {
+    render_compact_with_codes(report, true);
+}
+
+/// Prints a plain-Russian summary without machine `[id]` codes for interactive `[5]`.
+pub fn render_compact_user(report: &DoctorReport) {
+    render_compact_with_codes(report, false);
+}
+
+/// Prints a concise Auto-Doctor summary, optionally including `[finding.id]` codes.
+pub fn render_compact_with_codes(report: &DoctorReport, show_codes: bool) {
+    println!();
+    for line in format_compact_lines(report, show_codes) {
+        println!("{line}");
     }
 }
 
@@ -2597,5 +2667,43 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.id == "foreign_nrpt_or_dns_override" && f.title_ru.contains("127.65.71.2")));
+    }
+
+    #[test]
+    fn compact_renderer_hides_codes_and_cidr_in_user_mode_but_preserves_them_in_report_mode() {
+        let healthy = analyze(&healthy_baseline());
+        let user_healthy = format_compact_lines(&healthy, false).join("\n");
+        let report_healthy = format_compact_lines(&healthy, true).join("\n");
+        assert!(user_healthy.contains("ИТОГ ПРОВЕРКИ"), "{user_healthy}");
+        assert!(user_healthy.contains("Проблем не найдено."), "{user_healthy}");
+        assert!(!user_healthy.contains("AUTO-DOCTOR"), "{user_healthy}");
+        assert!(report_healthy.contains("ИТОГ AUTO-DOCTOR"), "{report_healthy}");
+        assert!(
+            report_healthy.contains("Критических проблем обхода не обнаружено."),
+            "{report_healthy}"
+        );
+
+        let mut raw = healthy_baseline();
+        raw["checks"]["egress"] = json!({
+            "status": "ok",
+            "vpn_active": true,
+            "fake_ip_active": true
+        });
+        let report = analyze(&raw);
+        let user_out = format_compact_lines(&report, false).join("\n");
+        let report_out = format_compact_lines(&report, true).join("\n");
+
+        assert!(user_out.contains("Рекомендации"), "{user_out}");
+        assert!(!user_out.contains("[tun_vpn_fake_ip]"), "{user_out}");
+        assert!(!user_out.contains("198.18.x.x"), "{user_out}");
+        assert!(!user_out.contains("240.x.x.x"), "{user_out}");
+        assert!(
+            user_out.contains("Активен VPN в режиме TUN"),
+            "{user_out}"
+        );
+
+        assert!(report_out.contains("ИТОГ AUTO-DOCTOR"), "{report_out}");
+        assert!(report_out.contains("[tun_vpn_fake_ip]"), "{report_out}");
+        assert!(report_out.contains("240.x.x.x"), "{report_out}");
     }
 }
