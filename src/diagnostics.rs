@@ -19,6 +19,10 @@ use std::{
 };
 
 const MAX_TEXT: u64 = 1024 * 1024;
+/// Upper bound on target binary inspection and hashing (512 MiB) so large
+/// Antigravity CLI binaries (e.g. 1.5.28 at 269–327 MB) are inspected rather
+/// than reported as `not_inspected`.
+const MAX_TARGET_INSPECT_BYTES: u64 = 512 * 1024 * 1024;
 
 fn unavailable(reason: &str) -> Value {
     json!({"status": reason})
@@ -225,7 +229,6 @@ fn installations_for_with(
     roots: Vec<(PathBuf, detector::DiscoverySource)>,
     include_path_clis: bool,
 ) -> Value {
-    const MAX_TARGET_INSPECT_BYTES: u64 = 256 * 1024 * 1024;
     let mut seen = BTreeSet::new();
     let mut all_targets = Vec::new();
     let mut result = Vec::new();
@@ -1441,5 +1444,11 @@ mod tests {
             summary["rules"][0]["overlapping_namespaces"],
             json!([".googleapis.com"])
         );
+    }
+
+    #[test]
+    fn max_target_inspect_bytes_covers_large_cli_binaries() {
+        assert_eq!(MAX_TARGET_INSPECT_BYTES, 512 * 1024 * 1024);
+        assert!(327 * 1024 * 1024 <= MAX_TARGET_INSPECT_BYTES);
     }
 }

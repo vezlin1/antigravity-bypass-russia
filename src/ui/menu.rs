@@ -2436,7 +2436,7 @@ pub fn handle_diagnostics() -> bool {
 
     if local.fake_ip_active {
         println!(
-            "  {} Обнаружен Fake-IP (198.18.0.0/15) — TUN VPN перехватывает системный DNS.",
+            "  {} Обнаружен Fake-IP (198.18.x.x / 240.x.x.x) — TUN VPN перехватывает системный DNS.",
             mark(Tone::Warn)
         );
     }
@@ -2664,7 +2664,7 @@ mod diagnostics_ui_tests {
             }
         );
 
-        // Fake-IP (198.18.0.0/15) must warn.
+        // Fake-IP (198.18.0.0/15 and 240.0.0.0/4) must warn.
         let fake_ip = ConnReport {
             host: crate::net::provider::DAILY_CLOUD_CODE.into(),
             resolved: vec!["198.18.0.42".into()],
@@ -2678,9 +2678,27 @@ mod diagnostics_ui_tests {
                 ip: Some("198.18.0.42".into())
             }
         );
+        let fake_ip_240 = ConnReport {
+            host: crate::net::provider::DAILY_CLOUD_CODE.into(),
+            resolved: vec!["240.1.1.1".into()],
+            connected: Some("240.1.1.1:443".into()),
+            http_status: Some(200),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_conn_report(&fake_ip_240, false),
+            ConnVerdict::FakeIpWarn {
+                ip: Some("240.1.1.1".into())
+            }
+        );
         assert!(crate::net::egress::is_fake_ip("198.18.0.1".parse().unwrap()));
         assert!(crate::net::egress::is_fake_ip(
             "198.19.255.254".parse().unwrap()
+        ));
+        assert!(crate::net::egress::is_fake_ip("240.0.0.1".parse().unwrap()));
+        assert!(crate::net::egress::is_fake_ip("240.1.1.1".parse().unwrap()));
+        assert!(!crate::net::egress::is_fake_ip(
+            "255.255.255.255".parse().unwrap()
         ));
         assert!(!crate::net::egress::is_fake_ip(
             "198.17.0.1".parse().unwrap()

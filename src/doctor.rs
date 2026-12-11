@@ -28,17 +28,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Known Russian / geo-blocked public relay IPs that previously beat EU relays by RTT
-/// (#49, #77, #82, #83, #102).
-const KNOWN_RU_RELAY_IPS: &[&str] = &[
-    "31.31.207.68",
-    "152.228.98.30",
-    "193.233.112.67",
-    "193.233.112.68",
-    "193.233.112.88",
-    "159.194.200.33",
-];
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Zone {
@@ -350,7 +339,8 @@ fn is_self_binary_file_name(name: &str) -> bool {
 }
 
 fn is_known_ru_relay(ip: &str) -> bool {
-    KNOWN_RU_RELAY_IPS.contains(&ip)
+    ip.parse::<IpAddr>()
+        .is_ok_and(provider::is_known_ru_relay_ip)
 }
 
 fn extract_conn_ips(conn: &Value) -> Vec<IpAddr> {
@@ -1019,9 +1009,9 @@ pub fn analyze(report: &Value) -> DoctorReport {
             zone: Zone::UserEnvironment,
             severity: Severity::Warning,
             title_ru: format!(
-                "Обнаружен перехват TUN VPN (Fake-IP 198.18.0.0/15): {target_text}"
+                "Обнаружен перехват TUN VPN (Fake-IP 198.18.x.x / 240.x.x.x): {target_text}"
             ),
-            explanation_ru: "Активный TUN-интерфейс VPN (Clash/Mihomo/Throne/Amnezia) подменяет DNS на диапазон 198.18.0.0/15.".into(),
+            explanation_ru: "Активный TUN-интерфейс VPN (Clash/Mihomo/Sing-box/Throne/Amnezia) подменяет DNS на диапазон Fake-IP (198.18.0.0/15 или 240.0.0.0/4).".into(),
             action_hint_ru: "Если VPN зарубежный — используйте режим только патча файлов (пункт [2]); иначе временно отключите TUN VPN и повторите пункт [1].".into(),
             fix: None,
         });
@@ -2134,7 +2124,7 @@ mod tests {
         assert!(f2.explanation_ru.contains("152.228.98.30"));
         for seed in provider::GEOHIDE_PROXY_V4 {
             assert!(
-                !KNOWN_RU_RELAY_IPS.contains(seed),
+                !provider::KNOWN_RU_RELAY_IPS.contains(seed),
                 "GEOHIDE_PROXY_V4 must not contain KNOWN_RU_RELAY_IPS entry {seed}"
             );
         }
@@ -2422,10 +2412,26 @@ mod tests {
             Some(FixAction::DisableDeadForeignNrpt { count: 1, dead_servers })
             if dead_servers == &vec!["111.88.96.50".to_owned()]
         ));
-        assert!(report
+        let fake_ip_finding = report
             .findings
             .iter()
-            .any(|f| f.id == "tun_vpn_fake_ip" && f.zone == Zone::UserEnvironment));
+            .find(|f| f.id == "tun_vpn_fake_ip" && f.zone == Zone::UserEnvironment)
+            .unwrap();
+        assert!(fake_ip_finding.title_ru.contains("240.x.x.x"));
+        assert!(fake_ip_finding.explanation_ru.contains("240.0.0.0/4"));
+
+        // Verify 240.1.1.1 resolved connection also triggers tun_vpn_fake_ip.
+        let mut raw_240 = healthy_baseline();
+        raw_240["checks"]["connection:daily-cloudcode-pa.googleapis.com"]["resolved"] =
+            json!(["240.1.1.1"]);
+        raw_240["checks"]["connection:daily-cloudcode-pa.googleapis.com"]["connected"] =
+            json!("240.1.1.1:443");
+        let report_240 = analyze(&raw_240);
+        assert!(report_240
+            .findings
+            .iter()
+            .any(|f| f.id == "tun_vpn_fake_ip"
+                && f.title_ru.contains("daily-cloudcode-pa.googleapis.com")));
     }
 
     #[test]

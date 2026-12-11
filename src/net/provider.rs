@@ -73,8 +73,25 @@ pub const NRPT_AGENT: &[&str] = &[
 
 pub const GEOHIDE_EU_DOH: &str = "https://eu.geohide.ru/dns-query";
 
+/// Known Russian / geo-blocked public relay IPs that previously beat EU relays by RTT
+/// (#49, #77, #82, #83, #102). Excluded from ranking and flagged by Auto-Doctor.
+pub const KNOWN_RU_RELAY_IPS: &[&str] = &[
+    "31.31.207.68",
+    "152.228.98.30",
+    "193.233.112.67",
+    "193.233.112.68",
+    "193.233.112.88",
+    "159.194.200.33",
+];
+
+pub fn is_known_ru_relay_ip(ip: std::net::IpAddr) -> bool {
+    KNOWN_RU_RELAY_IPS
+        .iter()
+        .any(|candidate| candidate.parse::<std::net::IpAddr>().ok() == Some(ip))
+}
+
 /// GeoHide EU frontends used as TLS candidates when its DoH endpoint is active.
-/// Known Russian relays (flagged in `doctor::KNOWN_RU_RELAY_IPS`) are excluded;
+/// Known Russian relays (flagged in `KNOWN_RU_RELAY_IPS`) are excluded;
 /// each address must pass verification for the particular hostname before use.
 pub const GEOHIDE_PROXY_V4: &[&str] = &[
     "5.175.161.40",

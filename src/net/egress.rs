@@ -7,14 +7,16 @@ pub struct Egress {
     pub fake_ip_active: bool,
 }
 
-/// Returns true if `ip` is inside `198.18.0.0/15` (RFC 2544 benchmark range used
-/// by Clash / Mihomo / sing-box / Nekoray Fake-IP TUN proxies, #46/#69/#75).
+/// Returns true if `ip` is inside `198.18.0.0/15` (RFC 2544 benchmark range) or
+/// `240.0.0.0/4` excluding `255.255.255.255` (RFC 1112 Class E / reserved range,
+/// e.g. `240.0.0.x` / `240.1.1.1`), both used by Clash / Mihomo / sing-box / Nekoray
+/// Fake-IP TUN proxies (#46/#69/#75).
 pub fn is_fake_ip_v4(ip: std::net::Ipv4Addr) -> bool {
     let [a, b, _, _] = ip.octets();
-    a == 198 && (b & 0xFE) == 18
+    (a == 198 && (b & 0xFE) == 18) || (a >= 240 && !ip.is_broadcast())
 }
 
-/// Returns true if `ip` is an IPv4 Fake-IP in `198.18.0.0/15`.
+/// Returns true if `ip` is an IPv4 Fake-IP in `198.18.0.0/15` or `240.0.0.0/4`.
 #[allow(dead_code)]
 pub fn is_fake_ip(ip: std::net::IpAddr) -> bool {
     match ip {
@@ -23,13 +25,13 @@ pub fn is_fake_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// Returns true if any parsed address falls inside the Fake-IP `198.18.0.0/15` range.
+/// Returns true if any parsed address falls inside a Fake-IP (`198.18.0.0/15` or `240.0.0.0/4`) range.
 #[allow(dead_code)]
 pub fn has_fake_ip_addr(addrs: &[std::net::IpAddr]) -> bool {
     addrs.iter().copied().any(is_fake_ip)
 }
 
-/// Returns true if any IP string (e.g. from `ConnReport.resolved`) is in `198.18.0.0/15`.
+/// Returns true if any IP string (e.g. from `ConnReport.resolved`) is in `198.18.0.0/15` or `240.0.0.0/4`.
 #[allow(dead_code)]
 pub fn has_fake_ip_str(addrs: &[String]) -> bool {
     addrs
@@ -39,7 +41,7 @@ pub fn has_fake_ip_str(addrs: &[String]) -> bool {
 }
 
 /// Convenience helper reporting whether local routing/DNS indicates an active
-/// Fake-IP TUN proxy (`198.18.0.0/15`).
+/// Fake-IP TUN proxy (`198.18.0.0/15` or `240.0.0.0/4`).
 #[allow(dead_code)]
 pub fn detect_fake_ip_active() -> bool {
     detect().is_some_and(|egress| egress.fake_ip_active)
@@ -53,9 +55,32 @@ fn gateway_is_fake_ip(gateway: Option<&str>) -> bool {
 
 #[cfg(any(windows, test))]
 fn has_explicit_fake_ip_route(routes: &[(std::net::Ipv4Addr, u8)]) -> bool {
-    routes
-        .iter()
-        .any(|&(dest, prefix_len)| prefix_len >= 15 && is_fake_ip_v4(dest))
+    routes.iter().any(|&(dest, prefix_len)| {
+        let [a, b, _, _] = dest.octets();
+        let is_198_18 = a == 198 && (b & 0xFE) == 18 && prefix_len >= 15;
+        let is_240 = a >= 240 && !dest.is_broadcast() && prefix_len >= 4;
+        is_198_18 || is_240
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn is_240_fake_ip_route_dest(dest: &str) -> bool {
+    let host = dest.split('/').next().unwrap_or(dest).trim();
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return ip.octets()[0] >= 240 && !ip.is_broadcast();
+    }
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return false;
+    }
+    let mut octets = Vec::with_capacity(parts.len());
+    for part in parts {
+        let Ok(value) = part.parse::<u8>() else {
+            return false;
+        };
+        octets.push(value);
+    }
+    octets[0] >= 240 && octets != [255, 255, 255, 255]
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -68,6 +93,7 @@ fn parse_macos_fake_ip_route(route_output: &str) -> bool {
                 || dest.starts_with("198.19.")
                 || dest == "198.18"
                 || dest == "198.19"
+                || is_240_fake_ip_route_dest(dest)
             {
                 return true;
             }
@@ -78,10 +104,12 @@ fn parse_macos_fake_ip_route(route_output: &str) -> bool {
 
 #[cfg(target_os = "macos")]
 fn macos_has_fake_ip_route() -> bool {
-    crate::system::command::output("route", ["-n", "get", "198.18.0.1"])
-        .ok()
-        .filter(|out| out.status.success())
-        .is_some_and(|out| parse_macos_fake_ip_route(&String::from_utf8_lossy(&out.stdout)))
+    ["198.18.0.1", "240.0.0.1"].into_iter().any(|probe| {
+        crate::system::command::output("route", ["-n", "get", probe])
+            .ok()
+            .filter(|out| out.status.success())
+            .is_some_and(|out| parse_macos_fake_ip_route(&String::from_utf8_lossy(&out.stdout)))
+    })
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -105,10 +133,12 @@ fn parse_resolv_conf_has_fake_ip(content: &str) -> bool {
 
 #[cfg(any(target_os = "linux", test))]
 fn parse_linux_fake_ip_route(route_output: &str) -> bool {
-    route_output
-        .lines()
-        .map(str::trim)
-        .any(|line| line.starts_with("198.18.") || line.starts_with("198.19."))
+    route_output.lines().map(str::trim).any(|line| {
+        let first = line.split_whitespace().next().unwrap_or("");
+        first.starts_with("198.18.")
+            || first.starts_with("198.19.")
+            || is_240_fake_ip_route_dest(first)
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -122,10 +152,12 @@ fn linux_has_fake_ip_signal(gateway: Option<&str>) -> bool {
     {
         return true;
     }
-    crate::system::command::output("ip", ["route", "show", "198.18.0.0/15"])
-        .ok()
-        .filter(|out| out.status.success())
-        .is_some_and(|out| parse_linux_fake_ip_route(&String::from_utf8_lossy(&out.stdout)))
+    ["198.18.0.0/15", "240.0.0.0/4"].into_iter().any(|cidr| {
+        crate::system::command::output("ip", ["route", "show", cidr])
+            .ok()
+            .filter(|out| out.status.success())
+            .is_some_and(|out| parse_linux_fake_ip_route(&String::from_utf8_lossy(&out.stdout)))
+    })
 }
 
 #[cfg(any(windows, test))]
@@ -1015,7 +1047,7 @@ mod tests {
     }
 
     #[test]
-    fn fake_ip_198_18_0_0_slash_15_detection_covers_exact_rfc2544_range() {
+    fn fake_ip_detection_covers_rfc2544_and_240_0_0_0_slash_4_ranges() {
         use std::net::{IpAddr, Ipv4Addr};
         for fake in [
             Ipv4Addr::new(198, 18, 0, 1),
@@ -1023,42 +1055,78 @@ mod tests {
             Ipv4Addr::new(198, 18, 255, 255),
             Ipv4Addr::new(198, 19, 0, 0),
             Ipv4Addr::new(198, 19, 123, 45),
+            Ipv4Addr::new(198, 19, 255, 254),
             Ipv4Addr::new(198, 19, 255, 255),
+            Ipv4Addr::new(240, 0, 0, 0),
+            Ipv4Addr::new(240, 0, 0, 1),
+            Ipv4Addr::new(240, 1, 1, 1),
+            Ipv4Addr::new(255, 255, 255, 254),
         ] {
             assert!(is_fake_ip_v4(fake), "{fake}");
             assert!(is_fake_ip(IpAddr::V4(fake)), "{fake}");
         }
         for normal in [
+            Ipv4Addr::new(1, 1, 1, 1),
+            Ipv4Addr::new(192, 168, 1, 1),
             Ipv4Addr::new(198, 17, 255, 255),
             Ipv4Addr::new(198, 20, 0, 0),
             Ipv4Addr::new(198, 51, 100, 1),
             Ipv4Addr::new(45, 131, 64, 204),
             Ipv4Addr::new(127, 0, 0, 53),
+            Ipv4Addr::new(239, 255, 255, 255),
+            Ipv4Addr::new(255, 255, 255, 255),
         ] {
             assert!(!is_fake_ip_v4(normal), "{normal}");
+            assert!(!is_fake_ip(IpAddr::V4(normal)), "{normal}");
         }
         assert!(has_fake_ip_str(&[
             "45.131.64.204".into(),
             "198.18.0.42".into()
         ]));
-        assert!(!has_fake_ip_str(&["45.131.64.204".into(), "::1".into()]));
+        assert!(has_fake_ip_str(&[
+            "45.131.64.204".into(),
+            "240.1.1.1".into()
+        ]));
+        assert!(!has_fake_ip_str(&[
+            "45.131.64.204".into(),
+            "255.255.255.255".into(),
+            "::1".into()
+        ]));
         assert!(has_explicit_fake_ip_route(&[
             (Ipv4Addr::new(0, 0, 0, 0), 0),
             (Ipv4Addr::new(198, 18, 0, 0), 15),
         ]));
+        assert!(has_explicit_fake_ip_route(&[
+            (Ipv4Addr::new(0, 0, 0, 0), 0),
+            (Ipv4Addr::new(240, 0, 0, 0), 4),
+        ]));
         assert!(!has_explicit_fake_ip_route(&[
             (Ipv4Addr::new(0, 0, 0, 0), 0),
             (Ipv4Addr::new(192, 168, 1, 0), 24),
+            (Ipv4Addr::new(224, 0, 0, 0), 4),
+            (Ipv4Addr::new(255, 255, 255, 255), 32),
         ]));
         assert!(parse_macos_fake_ip_route(
             "   route to: 198.18.0.1\ndestination: 198.18.0.0\n  interface: utun8\n"
         ));
+        assert!(parse_macos_fake_ip_route(
+            "   route to: 240.0.0.1\ndestination: 240.0.0.0\n  interface: utun8\n"
+        ));
+        assert!(parse_macos_fake_ip_route(
+            "   route to: 240.0.0.1\ndestination: 240\n  interface: utun8\n"
+        ));
         assert!(!parse_macos_fake_ip_route(
             "   route to: 198.18.0.1\ndestination: default\n  interface: en0\n"
         ));
+        assert!(!parse_macos_fake_ip_route(
+            "   route to: 255.255.255.255\ndestination: 255.255.255.255\n  interface: en0\n"
+        ));
         assert!(parse_resolv_conf_has_fake_ip("# Clash\nnameserver 198.18.0.2\n"));
+        assert!(parse_resolv_conf_has_fake_ip("# Sing-box\nnameserver 240.0.0.1\n"));
         assert!(!parse_resolv_conf_has_fake_ip("nameserver 127.0.0.53\n"));
         assert!(parse_linux_fake_ip_route("198.18.0.0/15 dev Meta scope link\n"));
+        assert!(parse_linux_fake_ip_route("240.0.0.0/4 dev singbox scope link\n"));
         assert!(!parse_linux_fake_ip_route("default via 192.168.1.1 dev ens18\n"));
+        assert!(!parse_linux_fake_ip_route("255.255.255.255 dev eth0 scope link\n"));
     }
 }

@@ -11,7 +11,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::net::hosts::write_entries as write_hosts_entries;
-use crate::net::provider::{GEOHIDE_EU_DOH, GEOHIDE_PROXY_V4, NRPT_AGENT, PRIMARY_CLOUD_CODE};
+use crate::net::provider::{
+    is_known_ru_relay_ip, GEOHIDE_EU_DOH, GEOHIDE_PROXY_V4, NRPT_AGENT, PRIMARY_CLOUD_CODE,
+};
 use crate::net::relay;
 use crate::net::resolver_pool::{self, Provider, Transport};
 use crate::net::resolvers;
@@ -159,7 +161,11 @@ pub(super) fn geohide_proxy_seeds(pool: &[Provider]) -> &'static [&'static str] 
 /// actually traverses a VPN tunnel (full or split-tunnel). Without a VPN,
 /// direct Google IPs answer `HEAD /` quickly with HTTP 404 and would outrank
 /// proxies while failing regional checks.
+/// Known Russian / geo-blocked relays (`KNOWN_RU_RELAY_IPS`) are never allowed.
 fn address_allowed_for_ranking(address: IpAddr, is_vpn_route: impl Fn(Ipv4Addr) -> bool) -> bool {
+    if is_known_ru_relay_ip(address) {
+        return false;
+    }
     match address {
         IpAddr::V4(ip) => !resolvers::looks_google(&address) || is_vpn_route(ip),
         IpAddr::V6(_) => false,
@@ -656,7 +662,12 @@ pub(super) fn refresh_active_pins(still_current: impl FnOnce() -> bool) -> Resul
     }
 
     let checks = run_parallel_ordered(&current, |(host, ip)| {
-        match super::health::probe_ip((*ip, 443).into(), host) {
+        let probe = if is_known_ru_relay_ip(IpAddr::V4(*ip)) {
+            Err("известный геоблокированный RU-релей".to_owned())
+        } else {
+            super::health::probe_ip((*ip, 443).into(), host)
+        };
+        match probe {
             Ok(_) => PinCheck::Healthy,
             Err(reason) => {
                 let candidate_count = ranked
@@ -801,7 +812,10 @@ pub(super) fn rotate_active_pins() -> Result<relay::RelayRotationReport, String>
             .find(|entry| entry.host == *host)
             .map(|entry| entry.ips.iter().map(|&(ip, _)| ip).collect())
             .unwrap_or_default();
-        let rotated_saved = cycle_candidates(&saved_ips, *active_ip);
+        let rotated_saved: Vec<Ipv4Addr> = cycle_candidates(&saved_ips, *active_ip)
+            .into_iter()
+            .filter(|ip| address_allowed_for_ranking(IpAddr::V4(*ip), address_routed_via_vpn))
+            .collect();
         if !rotated_saved.is_empty() {
             let addrs: Vec<IpAddr> = rotated_saved.iter().copied().map(IpAddr::V4).collect();
             let healthy = resolvers::rank_tls_v4(&addrs, host);
@@ -1118,10 +1132,14 @@ fn save(ranked: &[RankedHost]) -> Result<(), String> {
 }
 
 fn load() -> Vec<RankedHost> {
-    let Ok(text) = fs::read_to_string(rank_path()) else {
+    load_from(&rank_path(), address_routed_via_vpn)
+}
+
+fn load_from(path: &std::path::Path, is_vpn_route: impl Fn(Ipv4Addr) -> bool) -> Vec<RankedHost> {
+    let Ok(text) = fs::read_to_string(path) else {
         return Vec::new();
     };
-    parse_ranked(&text, address_routed_via_vpn)
+    parse_ranked(&text, is_vpn_route)
 }
 
 fn parse_ranked(text: &str, is_vpn_route: impl Fn(Ipv4Addr) -> bool) -> Vec<RankedHost> {
@@ -1185,6 +1203,57 @@ mod tests {
     }
 
     #[test]
+    fn known_ru_relay_ips_are_rejected_and_dropped_from_existing_rank_file() {
+        use crate::net::provider::KNOWN_RU_RELAY_IPS;
+
+        assert!(
+            KNOWN_RU_RELAY_IPS.contains(&"31.31.207.68"),
+            "expected 31.31.207.68 in KNOWN_RU_RELAY_IPS"
+        );
+        for &raw in KNOWN_RU_RELAY_IPS {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(
+                !address_allowed_for_ranking(ip, |_| false),
+                "KNOWN_RU_RELAY_IPS entry {raw} must be rejected without VPN"
+            );
+            assert!(
+                !address_allowed_for_ranking(ip, |_| true),
+                "KNOWN_RU_RELAY_IPS entry {raw} must be rejected even with VPN"
+            );
+        }
+
+        let poisoned = concat!(
+            "# antigravity-proxy-rank 1\n",
+            "# ts=1770000000\n",
+            "daily-cloudcode-pa.googleapis.com 31.31.207.68 42\n",
+            "daily-cloudcode-pa.googleapis.com 152.228.98.30 55\n",
+            "daily-cloudcode-pa.googleapis.com 45.131.64.204 120\n",
+            "cloudcode-pa.googleapis.com 31.31.207.68 41\n",
+            "cloudcode-pa.googleapis.com 193.233.112.67 49\n",
+            "aicode.googleapis.com 159.194.200.33 60\n",
+            "aicode.googleapis.com 5.175.161.3 130\n",
+        );
+
+        let parsed = parse_ranked(poisoned, |_| false);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].host, "daily-cloudcode-pa.googleapis.com");
+        assert_eq!(parsed[0].ips, vec![(Ipv4Addr::new(45, 131, 64, 204), 120)]);
+        assert_eq!(parsed[1].host, "aicode.googleapis.com");
+        assert_eq!(parsed[1].ips, vec![(Ipv4Addr::new(5, 175, 161, 3), 130)]);
+
+        // Also verify file-backed loading drops poisoned entries even when VPN routing is active.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("proxy_rank.conf");
+        fs::write(&path, poisoned).unwrap();
+        let loaded = load_from(&path, |_| true);
+        assert_eq!(loaded, parsed);
+        assert!(!loaded
+            .iter()
+            .flat_map(|h| h.ips.iter().map(|(ip, _)| *ip))
+            .any(|ip| is_known_ru_relay_ip(IpAddr::V4(ip))));
+    }
+
+    #[test]
     fn network_change_keeps_working_pins_and_only_accepts_verified_replacements() {
         let active = Ipv4Addr::new(192, 0, 2, 4);
         let alternate = Ipv4Addr::new(192, 0, 2, 5);
@@ -1240,14 +1309,9 @@ mod tests {
         let seeds = geohide_proxy_seeds(&with_geohide);
         assert!(seeds.contains(&"5.175.161.3"));
         assert!(seeds.contains(&"5.175.161.40"));
-        for ru_relay in [
-            "193.233.112.67",
-            "193.233.112.68",
-            "193.233.112.88",
-            "159.194.200.33",
-        ] {
+        for ru_relay in crate::net::provider::KNOWN_RU_RELAY_IPS {
             assert!(
-                !seeds.contains(&ru_relay),
+                !seeds.contains(ru_relay),
                 "GEOHIDE_PROXY_V4 must not seed RU relay {ru_relay}"
             );
         }
