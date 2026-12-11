@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import ssl
 import struct
@@ -289,6 +290,11 @@ def run_linux_runtime(args):
         raise SystemExit(0)
 
     assert os.getpid() == 1, 'The test must be PID 1 in its private namespace'
+    # util-linux <= 2.37 (Ubuntu 22.04) ignores SIGINT/SIGTERM in `unshare --fork`
+    # before forking and leaks SIG_IGN into the child namespace; restore SIG_DFL
+    # so spawned workers and daemons respond to SIGTERM normally.
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
     subprocess.run(['mount', '--make-rprivate', '/'], check=True)
     work = Path(tempfile.mkdtemp(prefix='ag-linux-runtime-'))
     shutil.copytree('/etc', work / 'etc', symlinks=True)
