@@ -83,14 +83,15 @@ def verified_distribution(root, platform, manifest):
     return archive
 
 
-def check_profile(binary, arch, target, label, expected_profile=None):
+def check_profile(binary, arch, target, label, expected_profile=None, gate_count=1):
     environment = dict(os.environ)
     environment[f"AGY_{arch.upper()}_FIXTURE"] = str(binary)
-    environment["AGY_X64_GATE_COUNT"] = "1"
+    environment["AGY_X64_GATE_COUNT"] = str(gate_count)
+    profile_var = f"AGY_{arch.upper()}_EXPECTED_PROFILE"
     if expected_profile:
-        environment["AGY_X64_EXPECTED_PROFILE"] = expected_profile
+        environment[profile_var] = expected_profile
     else:
-        environment.pop("AGY_X64_EXPECTED_PROFILE", None)
+        environment.pop(profile_var, None)
     filters = [f"official_{arch}_cli_fixture", "--ignored", "--nocapture"]
     if TEST_BINARY:
         # The unit-test executable a CI build job produced: the same tests cargo would run.
@@ -114,11 +115,11 @@ def check_profile(binary, arch, target, label, expected_profile=None):
 
 def check_historical(root, target, version, arch, expected):
     binary = fixture(root, version, arch, expected)
-    profile = "agy-x64-cli-hub-v3" if arch == "x64" else None
-    check_profile(binary, arch, target, f"{version} macOS {arch}", profile)
+    profile = "agy-x64-cli-hub-v3" if arch == "x64" else "agy-arm64-v2"
+    check_profile(binary, arch, target, f"{version} macOS {arch}", profile, gate_count=1)
 
 
-def check_distribution(root, temporary, target, platform, manifest, expected_profile=None):
+def check_distribution(root, temporary, target, platform, manifest, expected_x64_profile, expected_arm64_profile, x64_gate_count):
     folder = temporary / (manifest["version"] + "-" + platform)
     folder.mkdir(parents=True, exist_ok=True)
     binary = folder / ("agy.exe" if platform.startswith("windows") else "agy")
@@ -140,7 +141,8 @@ def check_distribution(root, temporary, target, platform, manifest, expected_pro
         arch,
         target,
         f"{manifest['version']} {platform}",
-        expected_profile if arch == "x64" else None,
+        expected_x64_profile if arch == "x64" else expected_arm64_profile,
+        gate_count=x64_gate_count,
     )
 
 
@@ -163,14 +165,18 @@ def main():
         root = (args.fixture_dir or temporary).resolve()
         pinned = json.loads((ROOT / "tests/upstream-versions.json").read_text())
         checks = [(check_historical, (root, args.target, *item)) for item in FIXTURES]
-        for platform, manifest in pinned["current"]["cli"].items():
-            # macOS transaction tests invoke codesign, which cannot sign PE/ELF.
-            # The Windows CI job covers those formats as well as both Mach-O builds.
-            if sys.platform != "darwin" or platform.startswith("darwin"):
-                checks.append((
-                    check_distribution,
-                    (root, temporary, args.target, platform, manifest, "agy-x64-validate-v5"),
-                ))
+        for release_key, x64_profile, arm64_profile, x64_gates in (
+            ("previous", "agy-x64-backend-v4", "agy-arm64-v2", 1),
+            ("current", "agy-x64-backend-v5", "agy-arm64-v3", 2),
+        ):
+            for platform, manifest in pinned[release_key]["cli"].items():
+                # macOS transaction tests invoke codesign, which cannot sign PE/ELF.
+                # The Windows CI job covers those formats as well as both Mach-O builds.
+                if sys.platform != "darwin" or platform.startswith("darwin"):
+                    checks.append((
+                        check_distribution,
+                        (root, temporary, args.target, platform, manifest, x64_profile, arm64_profile, x64_gates),
+                    ))
 
         if args.parallel and (os.cpu_count() or 1) >= 2 and "AGY_X64_PATCH_OUTPUT" not in os.environ:
             with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as workers:
