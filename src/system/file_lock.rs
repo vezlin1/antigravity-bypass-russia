@@ -254,7 +254,7 @@ fn query(paths: &[PathBuf]) -> Result<Vec<String>, String> {
         let mut count = 0;
         let mut reasons = 0;
         let mut entries = Vec::<RM_PROCESS_INFO>::new();
-        for _ in 0..3 {
+        for _ in 0..8 {
             let code = unsafe {
                 RmGetList(
                     handle,
@@ -277,8 +277,9 @@ fn query(paths: &[PathBuf]) -> Result<Vec<String>, String> {
             if code != ERROR_MORE_DATA || needed > 4096 {
                 return Err(format!("Проверка занятых файлов: {code}"));
             }
-            entries.resize(needed as usize, RM_PROCESS_INFO::default());
-            count = needed;
+            let capacity = needed.saturating_add(16);
+            entries.resize(capacity as usize, RM_PROCESS_INFO::default());
+            count = capacity;
         }
         Err("Список процессов меняется; повторите проверку".into())
     }

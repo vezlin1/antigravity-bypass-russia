@@ -333,67 +333,7 @@ fn find_installations_with(saved: Vec<PathBuf>) -> Vec<(PathBuf, DiscoverySource
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let candidates = [
-            "/opt/antigravity",
-            "/opt/Antigravity",
-            "/opt/antigravity-ide",
-            "/opt/Antigravity IDE",
-            "/opt/antigravity-cli",
-            "/opt/Antigravity CLI",
-            "/usr/lib/antigravity",
-            "/usr/lib/antigravity-ide",
-            "/usr/lib/antigravity-cli",
-            "/usr/share/antigravity",
-            "/usr/share/antigravity-ide",
-            "/usr/share/antigravity-cli",
-            "~/.local/share/antigravity",
-            "~/.local/share/antigravity-ide",
-            "~/.local/share/antigravity-cli",
-            "~/.config/Antigravity",
-            "~/.config/Antigravity IDE",
-            "~/.config/Antigravity CLI",
-            "~/.gemini/antigravity",
-            "~/.gemini/antigravity-ide",
-            "~/.gemini/antigravity-cli",
-            "~/.agy",
-        ];
-        for c in candidates {
-            let p = expand_env_vars(c);
-            if p.is_dir() && !installs.contains(&p) {
-                installs.push(p);
-            }
-        }
-
-        let ext_roots = [
-            "~/.vscode/extensions",
-            "~/.vscode-insiders/extensions",
-            "~/.cursor/extensions",
-            "~/.windsurf/extensions",
-            "~/.vscodium/extensions",
-        ];
-        for ext_root_str in ext_roots {
-            let ext_dir = expand_env_vars(ext_root_str);
-            if ext_dir.is_dir() {
-                if let Ok(entries) = std::fs::read_dir(&ext_dir) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if path.is_dir() {
-                            let name = path
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .to_lowercase();
-                            if (name.contains("antigravity")
-                                || name.starts_with("google.antigravity"))
-                                && !installs.contains(&path)
-                            {
-                                installs.push(path);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        collect_linux_installations(&mut installs, expand_env_vars);
     }
 
     let standard_end = installs.len();
@@ -418,6 +358,81 @@ fn find_installations_with(saved: Vec<PathBuf>) -> Vec<(PathBuf, DiscoverySource
             (path, source)
         })
         .collect()
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+const LINUX_CANDIDATES: &[&str] = &[
+    "/opt/antigravity",
+    "/opt/Antigravity",
+    "/opt/antigravity-ide",
+    "/opt/Antigravity IDE",
+    "/opt/antigravity-cli",
+    "/opt/Antigravity CLI",
+    "/usr/lib/antigravity",
+    "/usr/lib/antigravity-ide",
+    "/usr/lib/antigravity-cli",
+    "/usr/share/antigravity",
+    "/usr/share/antigravity-ide",
+    "/usr/share/antigravity-cli",
+    "~/.local/share/antigravity",
+    "~/.local/share/antigravity-ide",
+    "~/.local/share/antigravity-cli",
+    "~/.config/Antigravity",
+    "~/.config/Antigravity IDE",
+    "~/.config/Antigravity CLI",
+    "~/.gemini/antigravity",
+    "~/.gemini/antigravity-ide",
+    "~/.gemini/antigravity-cli",
+    "~/.agy",
+    "~/.antigravity-server",
+    "~/.antigravity-server-insiders",
+];
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+const LINUX_EXT_ROOTS: &[&str] = &[
+    "~/.vscode/extensions",
+    "~/.vscode-insiders/extensions",
+    "~/.vscode-server/extensions",
+    "~/.vscode-server-insiders/extensions",
+    "~/.cursor/extensions",
+    "~/.windsurf/extensions",
+    "~/.vscodium/extensions",
+];
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+fn collect_linux_installations(
+    installs: &mut Vec<PathBuf>,
+    mut expand: impl FnMut(&str) -> PathBuf,
+) {
+    for c in LINUX_CANDIDATES {
+        let p = expand(c);
+        if p.is_dir() && !installs.contains(&p) {
+            installs.push(p);
+        }
+    }
+
+    for ext_root_str in LINUX_EXT_ROOTS {
+        let ext_dir = expand(ext_root_str);
+        if ext_dir.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&ext_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        let name = path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_lowercase();
+                        if (name.contains("antigravity") || name.starts_with("google.antigravity"))
+                            && !installs.contains(&path)
+                        {
+                            installs.push(path);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn cli_search_dirs() -> Vec<PathBuf> {
@@ -1752,6 +1767,93 @@ mod detection_tests {
     #[ignore = "set AGY_X64_FIXTURE to a pinned official CLI binary"]
     fn official_x64_cli_fixture_discovery_works_for_file_directory_and_path() {
         assert_official_fixture_discovery("AGY_X64_FIXTURE");
+    }
+
+    #[test]
+    fn linux_discovery_finds_wsl_and_remote_ssh_servers_and_extensions() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+
+        let server_ls = home
+            .join(".antigravity-server")
+            .join("bin/abc123/extensions/antigravity/bin/language_server_linux_x64");
+        let server_insiders_ls = home
+            .join(".antigravity-server-insiders")
+            .join("bin/def456/extensions/antigravity/bin/language_server_linux_x64");
+        let vscode_server_ext =
+            home.join(".vscode-server/extensions/google.google-antigravity-1.14.0");
+        let vscode_server_ls = vscode_server_ext.join("bin/language_server_linux_x64");
+        let vscode_insiders_ext =
+            home.join(".vscode-server-insiders/extensions/google.antigravity-1.14.0");
+        let vscode_insiders_ls = vscode_insiders_ext.join("bin/language_server_linux_x64");
+        let unrelated_ext = home.join(".vscode-server/extensions/ms-python.python-2025.0.0");
+        let unrelated_ls = unrelated_ext.join("bin/language_server_linux_x64");
+
+        for file in [
+            &server_ls,
+            &server_insiders_ls,
+            &vscode_server_ls,
+            &vscode_insiders_ls,
+            &unrelated_ls,
+        ] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"\x7fELF").unwrap();
+        }
+
+        let expand = |raw: &str| {
+            if let Some(rest) = raw.strip_prefix("~/") {
+                home.join(rest)
+            } else {
+                root.path().join("sys").join(raw.trim_start_matches('/'))
+            }
+        };
+
+        let mut installs = Vec::new();
+        collect_linux_installations(&mut installs, expand);
+        // Repeated collection must preserve deduplication.
+        collect_linux_installations(&mut installs, expand);
+
+        let expected_roots = [
+            home.join(".antigravity-server"),
+            home.join(".antigravity-server-insiders"),
+            vscode_server_ext,
+            vscode_insiders_ext,
+        ];
+        assert_eq!(installs.len(), expected_roots.len(), "{installs:?}");
+        for expected in &expected_roots {
+            assert!(
+                installs.contains(expected),
+                "missing expected Linux remote root: {}",
+                expected.display()
+            );
+        }
+        assert!(
+            !installs.contains(&unrelated_ext),
+            "unrelated extension must not be discovered"
+        );
+
+        let discovered_targets: Vec<PathBuf> = installs
+            .iter()
+            .flat_map(|inst| find_targets_in_path(inst))
+            .filter(|t| t.kind == TargetKind::LanguageServer)
+            .map(|t| t.path)
+            .collect();
+        for expected_bin in [
+            &server_ls,
+            &server_insiders_ls,
+            &vscode_server_ls,
+            &vscode_insiders_ls,
+        ] {
+            assert!(
+                discovered_targets.contains(expected_bin),
+                "missing language server target: {}",
+                expected_bin.display()
+            );
+        }
+        assert!(
+            !discovered_targets.contains(&unrelated_ls),
+            "unrelated extension binary must not be discovered"
+        );
     }
 
     #[cfg(unix)]
