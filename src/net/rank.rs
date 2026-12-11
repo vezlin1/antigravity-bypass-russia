@@ -1222,13 +1222,36 @@ mod tests {
     #[test]
     fn geohide_proxy_seeds_follow_its_doh_endpoint_independently_of_udp() {
         let mut config = super::super::config::Config::default();
-        let pool = resolver_pool::from_config(&config).unwrap();
-        assert!(pool
+        let default_pool = resolver_pool::from_config(&config).unwrap();
+        assert!(default_pool
             .iter()
             .all(|provider| provider.udp_addresses().is_empty()));
-        let seeds = geohide_proxy_seeds(&pool);
+        assert!(
+            geohide_proxy_seeds(&default_pool).is_empty(),
+            "v3 defaults must not inject GeoHide proxy seeds"
+        );
+
+        config.doh.push(super::super::config::DohProvider {
+            name: "eu.geohide.ru".into(),
+            url: GEOHIDE_EU_DOH.into(),
+            bootstrap: vec!["217.60.245.219".parse().unwrap()],
+        });
+        let with_geohide = resolver_pool::from_config(&config).unwrap();
+        let seeds = geohide_proxy_seeds(&with_geohide);
         assert!(seeds.contains(&"5.175.161.3"));
         assert!(seeds.contains(&"5.175.161.40"));
+        for ru_relay in [
+            "193.233.112.67",
+            "193.233.112.68",
+            "193.233.112.88",
+            "159.194.200.33",
+        ] {
+            assert!(
+                !seeds.contains(&ru_relay),
+                "GEOHIDE_PROXY_V4 must not seed RU relay {ru_relay}"
+            );
+        }
+
         config.disabled_providers.push("eu.geohide.ru".into());
         assert!(geohide_proxy_seeds(&resolver_pool::from_config(&config).unwrap()).is_empty());
     }

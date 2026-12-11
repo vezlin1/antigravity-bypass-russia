@@ -53,26 +53,22 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            provider_defaults_version: 2,
+            provider_defaults_version: 3,
             // HTTPS hostname verification still applies to every bootstrap IP.
-            // Keep these in sync with the current A records of dns.dns-ai.ru:
-            // the endpoint is HTTP/2-only, so a retired address fails the
-            // whole provider even though the service itself is healthy.
+            // Keep these in sync with the current A records of the default DoH
+            // endpoints; stale bootstrap IPs delay failover until system DNS fallback.
             doh: vec![
                 DohProvider {
-                    name: "dns-ai.ru".into(),
-                    url: "https://dns.dns-ai.ru/dns-query".into(),
-                    bootstrap: vec![
-                        "45.151.102.219".parse().unwrap(),
-                        "194.87.196.13".parse().unwrap(),
-                    ],
+                    name: "pereval.top".into(),
+                    url: "https://free.pereval.top/dns-query".into(),
+                    bootstrap: vec!["153.80.200.170".parse().unwrap()],
                 },
                 DohProvider {
-                    name: "eu.geohide.ru".into(),
-                    url: super::provider::GEOHIDE_EU_DOH.into(),
+                    name: "magicdns.ru".into(),
+                    url: "https://dns.magicdns.ru/dns-query".into(),
                     bootstrap: vec![
-                        "217.60.245.219".parse().unwrap(),
-                        "217.60.245.233".parse().unwrap(),
+                        "217.144.190.216".parse().unwrap(),
+                        "109.120.187.249".parse().unwrap(),
                     ],
                 },
             ],
@@ -301,16 +297,58 @@ fn without_dev_marker(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
     let before = decode(bytes)?;
     let mut compatible = serde_json::to_vec_pretty(&raw).map_err(|e| e.to_string())?;
     if decode(&compatible)?.doh != before.doh {
-        // The old public defaults also had a single DoH. Record the already
-        // selected order explicitly so the next read keeps this dev choice.
-        raw["provider_order"] = serde_json::json!([before.doh[0].name]);
-        compatible = serde_json::to_vec_pretty(&raw).map_err(|e| e.to_string())?;
+        // Record the already selected DoH list in provider_order so removing
+        // provider_defaults_version preserves legacy 1- or 2-entry dev choices.
+        let order: Vec<&str> = before.doh.iter().map(|p| p.name.as_str()).collect();
+        if !order.is_empty() {
+            raw["provider_order"] = serde_json::json!(order);
+            compatible = serde_json::to_vec_pretty(&raw).map_err(|e| e.to_string())?;
+        }
     }
     Ok(Some(compatible))
 }
 
+fn is_legacy_stock_dns_ai(provider: &DohProvider) -> bool {
+    use std::net::Ipv4Addr;
+    const V2_3: &[IpAddr] = &[
+        IpAddr::V4(Ipv4Addr::new(192, 144, 59, 14)),
+        IpAddr::V4(Ipv4Addr::new(186, 246, 49, 127)),
+    ];
+    const V2_4: &[IpAddr] = &[
+        IpAddr::V4(Ipv4Addr::new(192, 144, 59, 14)),
+        IpAddr::V4(Ipv4Addr::new(186, 246, 49, 127)),
+        IpAddr::V4(Ipv4Addr::new(94, 232, 43, 149)),
+    ];
+    const V2_5: &[IpAddr] = &[
+        IpAddr::V4(Ipv4Addr::new(45, 151, 102, 219)),
+        IpAddr::V4(Ipv4Addr::new(194, 87, 196, 13)),
+    ];
+    provider.name == "dns-ai.ru"
+        && provider.url == "https://dns.dns-ai.ru/dns-query"
+        && [V2_3, V2_4, V2_5].contains(&provider.bootstrap.as_slice())
+}
+
+fn is_legacy_stock_geohide_eu(provider: &DohProvider) -> bool {
+    use std::net::Ipv4Addr;
+    const V2_5: &[IpAddr] = &[
+        IpAddr::V4(Ipv4Addr::new(217, 60, 245, 219)),
+        IpAddr::V4(Ipv4Addr::new(217, 60, 245, 233)),
+    ];
+    provider.name == "eu.geohide.ru"
+        && provider.url == super::provider::GEOHIDE_EU_DOH
+        && provider.bootstrap.as_slice() == V2_5
+}
+
+fn is_legacy_stock_doh_pool(doh: &[DohProvider]) -> bool {
+    match doh {
+        [first] => is_legacy_stock_dns_ai(first),
+        [first, second] => is_legacy_stock_dns_ai(first) && is_legacy_stock_geohide_eu(second),
+        _ => false,
+    }
+}
+
 // Old network.json files contain the previous defaults explicitly. Upgrade only
-// those exact bootstrap lists; custom endpoints/address lists remain user-owned.
+// unmodified legacy stock pools; custom endpoints/address lists remain user-owned.
 fn upgrade_builtin_defaults(config: &mut Config) {
     let forwarder = is_forwarder_process();
     let defaults = Config::default();
@@ -330,29 +368,13 @@ fn upgrade_builtin_defaults_with(
             upgrade_log_roots(&mut config.log_roots, &defaults.log_roots, cli);
         }
     }
-    let current = &defaults.doh[0].bootstrap;
-    let legacy: Vec<Vec<IpAddr>> = [
-        &["192.144.59.14", "186.246.49.127"][..],
-        &["192.144.59.14", "186.246.49.127", "94.232.43.149"][..],
-    ]
-    .iter()
-    .map(|list| list.iter().map(|ip| ip.parse().unwrap()).collect())
-    .collect();
-    for provider in &mut config.doh {
-        if provider.name == "dns-ai.ru"
-            && provider.url == "https://dns.dns-ai.ru/dns-query"
-            && legacy.contains(&provider.bootstrap)
-        {
-            provider.bootstrap = current.clone();
-        }
-    }
     for retired in ["xbox-dns.ru", "comss.one"] {
         forget_retired_provider(config, retired);
     }
     if config.provider_defaults_version < defaults.provider_defaults_version {
-        // Only extend the old stock pool. Explicit UDP-only, exclusions, custom
-        // endpoints and ordered configurations keep their transport choices.
-        if config.doh == defaults.doh[..1]
+        // Only migrate unmodified v1/v2 stock pools. Explicit UDP-only, exclusions,
+        // custom endpoints/bootstraps and ordered configurations keep their choices.
+        if is_legacy_stock_doh_pool(&config.doh)
             && config.extra_udp.is_empty()
             && config.disabled_providers.is_empty()
             && config.provider_order.is_empty()
@@ -361,9 +383,11 @@ fn upgrade_builtin_defaults_with(
         }
         config.provider_defaults_version = defaults.provider_defaults_version;
     }
-    // Keep an explicit GeoHide exclusion or ordering relevant to the older DoH
-    // migration above, then discard references to the removed built-in UDP.
-    forget_retired_provider(config, "geohide.ru");
+    // Keep explicit exclusions/ordering relevant to the stock-pool migration above,
+    // then discard dangling references to retired built-in providers (preserving custom definitions).
+    for retired in ["geohide.ru", "dns-ai.ru", "eu.geohide.ru"] {
+        forget_retired_provider(config, retired);
+    }
 }
 
 fn forget_retired_provider(config: &mut Config, name: &str) {
@@ -451,6 +475,25 @@ pub fn prepare_service() -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn stock_dns_ai(bootstrap: &[&str]) -> DohProvider {
+        DohProvider {
+            name: "dns-ai.ru".into(),
+            url: "https://dns.dns-ai.ru/dns-query".into(),
+            bootstrap: bootstrap.iter().map(|ip| ip.parse().unwrap()).collect(),
+        }
+    }
+
+    fn stock_geohide_eu() -> DohProvider {
+        DohProvider {
+            name: "eu.geohide.ru".into(),
+            url: super::super::provider::GEOHIDE_EU_DOH.into(),
+            bootstrap: vec![
+                "217.60.245.219".parse().unwrap(),
+                "217.60.245.233".parse().unwrap(),
+            ],
+        }
+    }
+
     #[test]
     fn generated_config_reads_in_both_new_and_public_schemas() {
         // v2.5.0 accepts only these fields in network.json.
@@ -466,83 +509,197 @@ mod tests {
         }
 
         let defaults = Config::default();
-        let mut public: PublicConfig =
+        assert_eq!(defaults.provider_defaults_version, 3);
+        assert_eq!(
+            defaults.doh.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["pereval.top", "magicdns.ru"]
+        );
+        let public: PublicConfig =
             serde_json::from_value(serde_json::to_value(&defaults).unwrap()).unwrap();
         assert_eq!(public.doh, defaults.doh);
-        public.doh.truncate(1);
-        let mut migrated: Config =
-            serde_json::from_value(serde_json::to_value(&public).unwrap()).unwrap();
-        upgrade_builtin_defaults(&mut migrated);
-        validate(&migrated).unwrap();
-        assert_eq!(migrated.doh, defaults.doh);
-        serde_json::from_slice::<PublicConfig>(&serde_json::to_vec(&migrated).unwrap()).unwrap();
-        let mut early_dev = serde_json::to_value(&public).unwrap();
-        early_dev["provider_defaults_version"] = 2.into();
-        let compatible = without_dev_marker(&serde_json::to_vec(&early_dev).unwrap())
+
+        // User keeping only [pereval.top] on disk (no provider_defaults_version) is preserved.
+        let mut pereval_only = PublicConfig {
+            doh: defaults.doh[..1].to_vec(),
+            extra_udp: vec![],
+            disabled_providers: vec![],
+            provider_order: vec![],
+            watch_region_errors: true,
+            log_roots: defaults.log_roots.clone(),
+        };
+        let mut kept: Config =
+            serde_json::from_value(serde_json::to_value(&pereval_only).unwrap()).unwrap();
+        upgrade_builtin_defaults(&mut kept);
+        validate(&kept).unwrap();
+        assert_eq!(kept.doh, defaults.doh[..1]);
+
+        // Real v1 stock [dns-ai.ru] and v2/v3.1.0 stock [dns-ai.ru, eu.geohide.ru] upgrade to v3.
+        for legacy_doh in [
+            vec![stock_dns_ai(&["45.151.102.219", "194.87.196.13"])],
+            vec![
+                stock_dns_ai(&["45.151.102.219", "194.87.196.13"]),
+                stock_geohide_eu(),
+            ],
+        ] {
+            pereval_only.doh = legacy_doh;
+            let mut migrated: Config =
+                serde_json::from_value(serde_json::to_value(&pereval_only).unwrap()).unwrap();
+            assert_eq!(migrated.provider_defaults_version, 0);
+            upgrade_builtin_defaults(&mut migrated);
+            validate(&migrated).unwrap();
+            assert_eq!(migrated.doh, defaults.doh);
+            serde_json::from_slice::<PublicConfig>(&serde_json::to_vec(&migrated).unwrap())
+                .unwrap();
+
+            // Early dev file with provider_defaults_version = 3 preserves 1- or 2-entry choice
+            // when stripped for v2.5.0 schema compatibility.
+            let mut early_dev = serde_json::to_value(&pereval_only).unwrap();
+            early_dev["provider_defaults_version"] = 3.into();
+            let compatible = without_dev_marker(&serde_json::to_vec(&early_dev).unwrap())
+                .unwrap()
+                .unwrap();
+            let restored: PublicConfig = serde_json::from_slice(&compatible).unwrap();
+            assert_eq!(restored.doh, pereval_only.doh);
+            assert_eq!(decode(&compatible).unwrap().doh, pereval_only.doh);
+            assert!(without_dev_marker(&compatible).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn without_dev_marker_handles_v3_missing_doh_and_empty_doh_safely() {
+        // Missing "doh" with dev marker: must not panic or write provider_order: [""].
+        let missing_doh = br#"{"provider_defaults_version": 3}"#;
+        let compatible = without_dev_marker(missing_doh).unwrap().unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&compatible).unwrap();
+        assert!(raw.get("provider_defaults_version").is_none());
+        assert!(raw.get("provider_order").is_none());
+        assert_eq!(decode(&compatible).unwrap().doh, Config::default().doh);
+
+        // Empty "doh": [] with UDP provider: must not panic or write provider_order: [""].
+        let empty_doh_udp = serde_json::to_vec(&serde_json::json!({
+            "provider_defaults_version": 3,
+            "doh": [],
+            "extra_udp": [{"name": "my-udp", "addresses": ["192.0.2.53"]}]
+        }))
+        .unwrap();
+        let compatible = without_dev_marker(&empty_doh_udp).unwrap().unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&compatible).unwrap();
+        assert!(raw.get("provider_defaults_version").is_none());
+        assert!(raw.get("provider_order").is_none());
+        let decoded = decode(&compatible).unwrap();
+        assert!(decoded.doh.is_empty());
+        assert_eq!(decoded.extra_udp.len(), 1);
+
+        // Empty "doh": [] with no UDP provider returns validation error instead of panicking.
+        let empty_invalid = br#"{"provider_defaults_version": 3, "doh": []}"#;
+        assert!(without_dev_marker(empty_invalid).is_err());
+
+        // v3 defaults with dev marker strip cleanly without synthetic provider_order.
+        let mut v3_dev = serde_json::to_value(Config::default()).unwrap();
+        v3_dev["provider_defaults_version"] = 3.into();
+        let compatible = without_dev_marker(&serde_json::to_vec(&v3_dev).unwrap())
             .unwrap()
             .unwrap();
-        let restored: PublicConfig = serde_json::from_slice(&compatible).unwrap();
-        assert_eq!(restored.doh, public.doh);
-        assert_eq!(decode(&compatible).unwrap().doh, public.doh);
-        assert!(without_dev_marker(&compatible).unwrap().is_none());
+        let raw: serde_json::Value = serde_json::from_slice(&compatible).unwrap();
+        assert!(raw.get("provider_defaults_version").is_none());
+        assert_eq!(raw["provider_order"], serde_json::json!([]));
+        assert_eq!(decode(&compatible).unwrap().doh, Config::default().doh);
     }
 
     #[test]
     fn old_provider_settings_upgrade_without_resetting_user_choices() {
-        for previous in [
+        let historical_dns_ai = [
             serde_json::json!(["192.144.59.14", "186.246.49.127"]),
             serde_json::json!(["192.144.59.14", "186.246.49.127", "94.232.43.149"]),
-        ] {
-            let mut config: Config = serde_json::from_value(serde_json::json!({
-                "doh": [{"name": "dns-ai.ru", "url": "https://dns.dns-ai.ru/dns-query", "bootstrap": previous}],
-                "provider_order": ["xbox-dns.ru", "comss.one"],
-                "disabled_providers": ["xbox-dns.ru", "comss.one"],
-                "watch_region_errors": false
-            })).unwrap();
-            upgrade_builtin_defaults(&mut config);
-            assert_eq!(config.doh[0].bootstrap, Config::default().doh[0].bootstrap);
-            assert!(config.provider_order.is_empty());
-            assert!(config.disabled_providers.is_empty());
-            assert!(validate(&config).is_ok());
-            let upgraded = serde_json::to_value(&config).unwrap();
-            upgrade_builtin_defaults(&mut config);
-            assert_eq!(upgraded, serde_json::to_value(&config).unwrap());
+            serde_json::json!(["45.151.102.219", "194.87.196.13"]),
+        ];
+        // Both real v1 stock ([dns-ai.ru]) and real v2/v3.1.0 stock ([dns-ai.ru, eu.geohide.ru])
+        // with any of the 3 shipped dns-ai.ru bootstraps upgrade cleanly to v3 defaults.
+        for previous in &historical_dns_ai {
+            for include_geohide_eu in [false, true] {
+                let mut doh = vec![serde_json::json!({
+                    "name": "dns-ai.ru",
+                    "url": "https://dns.dns-ai.ru/dns-query",
+                    "bootstrap": previous
+                })];
+                if include_geohide_eu {
+                    doh.push(serde_json::json!({
+                        "name": "eu.geohide.ru",
+                        "url": super::super::provider::GEOHIDE_EU_DOH,
+                        "bootstrap": ["217.60.245.219", "217.60.245.233"]
+                    }));
+                }
+                let mut config: Config = serde_json::from_value(serde_json::json!({
+                    "doh": doh,
+                    "provider_order": ["xbox-dns.ru", "comss.one"],
+                    "disabled_providers": ["xbox-dns.ru", "comss.one"],
+                    "watch_region_errors": false
+                }))
+                .unwrap();
+                assert_eq!(config.provider_defaults_version, 0);
+                upgrade_builtin_defaults(&mut config);
+                assert_eq!(config.doh, Config::default().doh);
+                assert!(!config.watch_region_errors);
+                assert!(config.provider_order.is_empty());
+                assert!(config.disabled_providers.is_empty());
+                assert!(validate(&config).is_ok());
+
+                // Idempotent on second upgrade and after JSON round-trip (no version field on disk).
+                let upgraded_json = serde_json::to_vec(&config).unwrap();
+                let upgraded_value = serde_json::to_value(&config).unwrap();
+                upgrade_builtin_defaults(&mut config);
+                assert_eq!(upgraded_value, serde_json::to_value(&config).unwrap());
+                assert_eq!(decode(&upgraded_json).unwrap().doh, Config::default().doh);
+            }
         }
+
+        // Pool ordering after upgrade puts pereval.top first, magicdns.ru second,
+        // and respects explicit provider_order.
         let mut config: Config = serde_json::from_value(serde_json::json!({
-            "doh": [{"name": "dns-ai.ru", "url": "https://dns.dns-ai.ru/dns-query", "bootstrap": ["192.144.59.14", "186.246.49.127"]}],
-            "provider_order": ["xbox-dns.ru", "comss.one"],
-            "disabled_providers": ["xbox-dns.ru", "comss.one"],
+            "doh": [
+                {"name": "dns-ai.ru", "url": "https://dns.dns-ai.ru/dns-query", "bootstrap": ["45.151.102.219", "194.87.196.13"]},
+                {"name": "eu.geohide.ru", "url": super::super::provider::GEOHIDE_EU_DOH, "bootstrap": ["217.60.245.219", "217.60.245.233"]}
+            ],
             "watch_region_errors": false
-        })).unwrap();
+        }))
+        .unwrap();
         upgrade_builtin_defaults(&mut config);
         assert!(!config.watch_region_errors);
-        assert!(config.disabled_providers.is_empty());
         let pool = super::super::resolver_pool::from_config(&config).unwrap();
         assert_eq!(
             pool.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
-            ["dns-ai.ru", "eu.geohide.ru"]
+            ["pereval.top", "magicdns.ru"]
         );
-        config.provider_order = vec!["eu.geohide.ru".into(), "dns-ai.ru".into()];
+        config.provider_order = vec!["magicdns.ru".into(), "pereval.top".into()];
         let pool = super::super::resolver_pool::from_config(&config).unwrap();
         assert_eq!(
             pool.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
-            ["eu.geohide.ru", "dns-ai.ru"]
+            ["magicdns.ru", "pereval.top"]
         );
     }
 
     #[test]
-    fn new_doh_is_only_added_to_the_old_unmodified_pool() {
+    fn new_doh_only_replaces_unmodified_legacy_stock_pools() {
         for edit in [
             "udp_only",
-            "custom_bootstrap",
-            "disabled",
-            "ordered",
+            "pereval_only",
+            "custom_bootstrap_v1",
+            "custom_bootstrap_v2",
+            "disabled_geohide",
+            "ordered_geohide",
+            "ordered_legacy_doh",
+            "disabled_legacy_doh",
             "custom_udp",
-            "current",
+            "current_version",
         ] {
-            let mut config = Config::default();
-            config.provider_defaults_version = 0;
-            config.doh.truncate(1);
+            let mut config = Config {
+                provider_defaults_version: 0,
+                doh: vec![
+                    stock_dns_ai(&["45.151.102.219", "194.87.196.13"]),
+                    stock_geohide_eu(),
+                ],
+                ..Config::default()
+            };
             match edit {
                 "udp_only" => {
                     config.doh.clear();
@@ -551,14 +708,25 @@ mod tests {
                         addresses: vec!["192.0.2.53".parse().unwrap()],
                     });
                 }
-                "custom_bootstrap" => config.doh[0].bootstrap.clear(),
-                "disabled" => config.disabled_providers.push("geohide.ru".into()),
-                "ordered" => config.provider_order.push("geohide.ru".into()),
+                "pereval_only" => {
+                    config.doh = vec![Config::default().doh[0].clone()];
+                }
+                "custom_bootstrap_v1" => {
+                    config.doh.truncate(1);
+                    config.doh[0].bootstrap.clear();
+                }
+                "custom_bootstrap_v2" => {
+                    config.doh[1].bootstrap = vec!["192.0.2.44".parse().unwrap()];
+                }
+                "disabled_geohide" => config.disabled_providers.push("geohide.ru".into()),
+                "ordered_geohide" => config.provider_order.push("geohide.ru".into()),
+                "ordered_legacy_doh" => config.provider_order.push("eu.geohide.ru".into()),
+                "disabled_legacy_doh" => config.disabled_providers.push("eu.geohide.ru".into()),
                 "custom_udp" => config.extra_udp.push(UdpProvider {
                     name: "custom".into(),
                     addresses: vec!["192.0.2.10".parse().unwrap()],
                 }),
-                _ => config.provider_defaults_version = 2,
+                _ => config.provider_defaults_version = 3,
             }
             let before = config.doh.clone();
             upgrade_builtin_defaults(&mut config);
@@ -568,24 +736,35 @@ mod tests {
     }
 
     #[test]
-    fn removed_default_geohide_is_pruned_from_saved_provider_lists() {
+    fn dangling_retired_provider_names_are_pruned_from_saved_provider_lists() {
         let mut config = Config {
-            disabled_providers: vec!["geohide.ru".into()],
-            provider_order: vec![
+            disabled_providers: vec![
+                "xbox-dns.ru".into(),
+                "comss.one".into(),
                 "geohide.ru".into(),
-                "eu.geohide.ru".into(),
                 "dns-ai.ru".into(),
+                "eu.geohide.ru".into(),
+            ],
+            provider_order: vec![
+                "xbox-dns.ru".into(),
+                "comss.one".into(),
+                "geohide.ru".into(),
+                "dns-ai.ru".into(),
+                "eu.geohide.ru".into(),
+                "magicdns.ru".into(),
+                "pereval.top".into(),
             ],
             ..Config::default()
         };
         upgrade_builtin_defaults(&mut config);
         assert!(config.disabled_providers.is_empty());
+        assert_eq!(config.provider_order, ["magicdns.ru", "pereval.top"]);
         let pool = super::super::resolver_pool::from_config(&config).unwrap();
         assert_eq!(
             pool.iter()
                 .map(|provider| provider.name.as_str())
                 .collect::<Vec<_>>(),
-            ["eu.geohide.ru", "dns-ai.ru"]
+            ["magicdns.ru", "pereval.top"]
         );
     }
 
@@ -607,7 +786,13 @@ mod tests {
 
     #[test]
     fn retired_provider_names_preserve_explicit_custom_definitions() {
-        for name in ["xbox-dns.ru", "comss.one", "geohide.ru"] {
+        for name in [
+            "xbox-dns.ru",
+            "comss.one",
+            "geohide.ru",
+            "dns-ai.ru",
+            "eu.geohide.ru",
+        ] {
             for use_doh in [false, true] {
                 let mut config = Config::default();
                 if use_doh {
@@ -626,7 +811,7 @@ mod tests {
                 config.disabled_providers = vec![name.into()];
                 let before = serde_json::to_value(&config).unwrap();
                 upgrade_builtin_defaults(&mut config);
-                assert_eq!(before, serde_json::to_value(&config).unwrap());
+                assert_eq!(before, serde_json::to_value(&config).unwrap(), "{name} doh={use_doh}");
                 assert!(validate(&config).is_ok());
             }
         }
@@ -651,23 +836,41 @@ mod tests {
         config.provider_order = vec!["typo".into()];
         upgrade_builtin_defaults(&mut config);
         assert!(validate(&config).is_err());
-        config.doh[0].url = "https://custom.test/dns-query".into();
-        config.doh[0].bootstrap = vec![
-            "192.144.59.14".parse().unwrap(),
-            "186.246.49.127".parse().unwrap(),
-        ];
-        upgrade_builtin_defaults(&mut config);
-        assert_eq!(config.doh[0].bootstrap.len(), 2);
-        // A list the user edited is custom even when it starts from the old defaults.
-        config.doh[0].url = "https://dns.dns-ai.ru/dns-query".into();
-        config.doh[0].bootstrap = vec![
-            "192.144.59.14".parse().unwrap(),
-            "186.246.49.127".parse().unwrap(),
-            "94.232.43.149".parse().unwrap(),
-            "192.0.2.7".parse().unwrap(),
-        ];
-        upgrade_builtin_defaults(&mut config);
-        assert_eq!(config.doh[0].bootstrap.len(), 4);
+
+        // Custom URL or edited bootstrap on a legacy dns-ai.ru entry is never overwritten.
+        let mut custom_legacy = Config {
+            provider_defaults_version: 0,
+            doh: vec![DohProvider {
+                name: "dns-ai.ru".into(),
+                url: "https://custom.test/dns-query".into(),
+                bootstrap: vec![
+                    "192.144.59.14".parse().unwrap(),
+                    "186.246.49.127".parse().unwrap(),
+                ],
+            }],
+            ..Config::default()
+        };
+        let expected = custom_legacy.doh.clone();
+        upgrade_builtin_defaults(&mut custom_legacy);
+        assert_eq!(custom_legacy.doh, expected);
+
+        let mut extended_bootstrap = Config {
+            provider_defaults_version: 0,
+            doh: vec![DohProvider {
+                name: "dns-ai.ru".into(),
+                url: "https://dns.dns-ai.ru/dns-query".into(),
+                bootstrap: vec![
+                    "192.144.59.14".parse().unwrap(),
+                    "186.246.49.127".parse().unwrap(),
+                    "94.232.43.149".parse().unwrap(),
+                    "192.0.2.7".parse().unwrap(),
+                ],
+            }],
+            ..Config::default()
+        };
+        upgrade_builtin_defaults(&mut extended_bootstrap);
+        assert_eq!(extended_bootstrap.doh.len(), 1);
+        assert_eq!(extended_bootstrap.doh[0].bootstrap.len(), 4);
     }
 
     fn abs_path(unix_like: &str) -> PathBuf {

@@ -68,30 +68,23 @@ impl Provider {
 pub fn from_config(config: &config::Config) -> Result<Vec<Provider>, String> {
     config::validate(config)?;
     let mut providers: Vec<_> = config
-        .extra_udp
+        .doh
         .iter()
         .map(|p| Provider {
             name: p.name.clone(),
-            transport: Transport::Udp(p.addresses.clone()),
+            transport: Transport::Doh(p.clone()),
         })
+        .chain(config.extra_udp.iter().map(|p| Provider {
+            name: p.name.clone(),
+            transport: Transport::Udp(p.addresses.clone()),
+        }))
+        .filter(|p| !config.disabled_providers.contains(&p.name))
         .collect();
-    providers.extend(config.doh.iter().map(|p| Provider {
-        name: p.name.clone(),
-        transport: Transport::Doh(p.clone()),
-    }));
-    providers.retain(|p| !config.disabled_providers.contains(&p.name));
-    // dns-ai leads by default, including when an old config lists only UDP
-    // providers. An explicit position for dns-ai remains the user's choice.
-    let explicit_lead = config.provider_order.iter().any(|name| name == "dns-ai.ru");
     providers.sort_by_key(|p| {
-        if !explicit_lead && p.name == "dns-ai.ru" {
-            return 0;
-        }
         config
             .provider_order
             .iter()
             .position(|name| name == &p.name)
-            .map(|position| position + 1)
             .unwrap_or(usize::MAX)
     });
     Ok(providers)
@@ -186,7 +179,7 @@ struct BreakerEntry {
     open_until: Option<Instant>,
 }
 
-/// Per-upstream circuit breaker so a dead resolver (e.g. `dns-ai.ru` timing out)
+/// Per-upstream circuit breaker so a dead lead resolver timing out
 /// stops stalling every cache miss with `PREFERENCE_GRACE` / full budget timeouts.
 #[derive(Debug)]
 pub struct CircuitBreaker {
@@ -361,12 +354,12 @@ mod tests {
             name: "custom".into(),
             addresses: vec!["192.0.2.1".parse().unwrap()],
         });
-        c.disabled_providers = vec!["eu.geohide.ru".into()];
-        c.provider_order = vec!["dns-ai.ru".into(), "custom".into()];
+        c.disabled_providers = vec!["magicdns.ru".into()];
+        c.provider_order = vec!["pereval.top".into(), "custom".into()];
         let pool = from_config(&c).unwrap();
         assert_eq!(
             pool.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
-            ["dns-ai.ru", "custom"]
+            ["pereval.top", "custom"]
         );
         assert!(
             pool[0].udp_addresses().is_empty(),
@@ -379,6 +372,44 @@ mod tests {
         c.provider_order.push("missing".into());
         assert!(from_config(&c).is_err());
     }
+
+    #[test]
+    fn default_order_puts_pereval_then_magicdns_before_udp_and_respects_provider_order() {
+        let mut c = config::Config::default();
+        let default_pool = from_config(&c).unwrap();
+        assert_eq!(
+            default_pool
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            ["pereval.top", "magicdns.ru"]
+        );
+
+        c.extra_udp.push(config::UdpProvider {
+            name: "custom-udp".into(),
+            addresses: vec!["192.0.2.53".parse().unwrap()],
+        });
+        let with_udp = from_config(&c).unwrap();
+        assert_eq!(
+            with_udp.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["pereval.top", "magicdns.ru", "custom-udp"]
+        );
+
+        c.provider_order = vec!["magicdns.ru".into()];
+        let reordered = from_config(&c).unwrap();
+        assert_eq!(
+            reordered.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["magicdns.ru", "pereval.top", "custom-udp"]
+        );
+
+        c.provider_order = vec!["custom-udp".into()];
+        let udp_first = from_config(&c).unwrap();
+        assert_eq!(
+            udp_first.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["custom-udp", "pereval.top", "magicdns.ru"]
+        );
+    }
+
     #[test]
     fn duplicate_provider_names_and_all_disabled_are_invalid() {
         let mut c = config::Config::default();
@@ -391,7 +422,7 @@ mod tests {
             .map(|p| p.name.clone())
             .collect();
         assert!(from_config(&c).is_err());
-        c.disabled_providers.retain(|name| name != "dns-ai.ru");
+        c.disabled_providers.retain(|name| name != "pereval.top");
         let pool = from_config(&c).unwrap();
         assert_eq!(pool.len(), 1);
         assert_eq!(pool[0].kind(), "doh");

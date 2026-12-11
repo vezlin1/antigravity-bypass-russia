@@ -73,16 +73,13 @@ pub const NRPT_AGENT: &[&str] = &[
 
 pub const GEOHIDE_EU_DOH: &str = "https://eu.geohide.ru/dns-query";
 
-/// GeoHide frontends used as TLS candidates when its DoH endpoint is active.
-/// Each address must pass verification for the particular hostname before use.
+/// GeoHide EU frontends used as TLS candidates when its DoH endpoint is active.
+/// Known Russian relays (flagged in `doctor::KNOWN_RU_RELAY_IPS`) are excluded;
+/// each address must pass verification for the particular hostname before use.
 pub const GEOHIDE_PROXY_V4: &[&str] = &[
-    "193.233.112.68",
-    "193.233.112.88",
     "5.175.161.40",
     "5.175.161.3",
     "45.13.237.213",
-    "159.194.200.33",
-    "193.233.112.67",
     "37.221.93.141",
     "143.20.64.192",
     "37.221.93.128",

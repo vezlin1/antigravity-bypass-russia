@@ -32,6 +32,7 @@ use std::{
 /// (#49, #77, #82, #83, #102).
 const KNOWN_RU_RELAY_IPS: &[&str] = &[
     "31.31.207.68",
+    "152.228.98.30",
     "193.233.112.67",
     "193.233.112.68",
     "193.233.112.88",
@@ -2117,6 +2118,26 @@ mod tests {
             .unwrap();
         assert_eq!(f.zone, Zone::BypassBroken);
         assert!(f.explanation_ru.contains("31.31.207.68"));
+
+        // Verify newly added cf.dns-ai.ru RU relay (152.228.98.30) is also detected
+        // and that GEOHIDE_PROXY_V4 has zero overlap with KNOWN_RU_RELAY_IPS.
+        let mut raw_sprinthost = healthy_baseline();
+        raw_sprinthost["hosts"]["owned_entries"] = json!([
+            {"host": "daily-cloudcode-pa.googleapis.com", "ip": "152.228.98.30"}
+        ]);
+        let report_sprinthost = analyze(&raw_sprinthost);
+        let f2 = report_sprinthost
+            .findings
+            .iter()
+            .find(|f| f.id == "geo_blocked_relay_or_region_refusal")
+            .unwrap();
+        assert!(f2.explanation_ru.contains("152.228.98.30"));
+        for seed in provider::GEOHIDE_PROXY_V4 {
+            assert!(
+                !KNOWN_RU_RELAY_IPS.contains(seed),
+                "GEOHIDE_PROXY_V4 must not contain KNOWN_RU_RELAY_IPS entry {seed}"
+            );
+        }
     }
 
     #[test]
