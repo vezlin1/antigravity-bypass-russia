@@ -213,7 +213,8 @@ fn save_record(path: &Path, record: &AttemptRecord) -> Result<(), String> {
 
 pub(super) fn safe_file_name(path: &Path) -> Option<String> {
     let raw = path.file_name()?.to_string_lossy();
-    let cleaned: String = raw
+    let base = raw.rsplit(['/', '\\']).find(|s| !s.is_empty())?;
+    let cleaned: String = base
         .chars()
         .filter(|c| !c.is_control() && !matches!(c, '/' | '\\'))
         .take(128)
