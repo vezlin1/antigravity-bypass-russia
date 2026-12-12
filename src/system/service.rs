@@ -523,6 +523,40 @@ fn mac_job_loaded() -> Result<bool, String> {
     )
 }
 
+/// How long `unload_mac_job` waits for launchd to drop the job after `bootout`.
+#[cfg(any(target_os = "macos", test))]
+const LAUNCHD_UNLOAD_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
+#[cfg(any(target_os = "macos", test))]
+const LAUNCHD_UNLOAD_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// `launchctl bootout` can return while launchd is still tearing the job down
+/// (the daemon is handling SIGTERM), so `launchctl print` briefly still finds
+/// it (#154). Polls until the job is gone (`Ok(true)`) or the budget is spent
+/// (`Ok(false)`); a failed query stops the wait.
+#[cfg(any(target_os = "macos", test))]
+fn wait_for_launchd_unload<Q, S>(
+    mut loaded: Q,
+    mut sleep: S,
+    budget: std::time::Duration,
+    poll: std::time::Duration,
+) -> Result<bool, String>
+where
+    Q: FnMut() -> Result<bool, String>,
+    S: FnMut(std::time::Duration),
+{
+    let mut waited = std::time::Duration::ZERO;
+    loop {
+        if !loaded()? {
+            return Ok(true);
+        }
+        if waited >= budget {
+            return Ok(false);
+        }
+        sleep(poll);
+        waited += poll;
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn unload_mac_job() -> Result<(), String> {
     if !mac_job_loaded()? {
@@ -533,16 +567,21 @@ fn unload_mac_job() -> Result<(), String> {
         ["bootout", &format!("system/{LAUNCHD_LABEL}")],
     )
     .map_err(|e| format!("launchctl bootout: {e}"))?;
-    if !output.status.success() && mac_job_loaded()? {
+    if wait_for_launchd_unload(
+        mac_job_loaded,
+        std::thread::sleep,
+        LAUNCHD_UNLOAD_BUDGET,
+        LAUNCHD_UNLOAD_POLL,
+    )? {
+        return Ok(());
+    }
+    if !output.status.success() {
         return Err(format!(
             "Не выгрузить DNS-службу: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    if mac_job_loaded()? {
-        return Err("DNS-служба ещё зарегистрирована в launchd; повторите отключение".into());
-    }
-    Ok(())
+    Err("DNS-служба ещё зарегистрирована в launchd; повторите отключение".into())
 }
 
 #[cfg(test)]
@@ -561,6 +600,101 @@ mod launchd_tests {
         );
         assert!(super::classify_launchd_query(false, Some(1), "Operation not permitted").is_err());
         assert!(super::classify_launchd_query(false, None, "").is_err());
+    }
+
+    #[test]
+    fn unload_waits_for_launchd_to_drop_the_job_within_a_budget() {
+        use std::time::Duration;
+        let budget = Duration::from_secs(1);
+        let poll = Duration::from_millis(250);
+
+        // Still listed right after bootout, gone on the third query (#154).
+        let mut queries = 0;
+        let mut slept = Duration::ZERO;
+        let unloaded = wait_for_launchd_unload(
+            || {
+                queries += 1;
+                Ok(queries < 3)
+            },
+            |d| slept += d,
+            budget,
+            poll,
+        )
+        .unwrap();
+        assert!(unloaded);
+        assert_eq!(queries, 3);
+        assert_eq!(slept, poll * 2);
+
+        // Never drops: give up after the budget, without sleeping past it.
+        let mut queries = 0;
+        let mut slept = Duration::ZERO;
+        let unloaded = wait_for_launchd_unload(
+            || {
+                queries += 1;
+                Ok(true)
+            },
+            |d| slept += d,
+            budget,
+            poll,
+        )
+        .unwrap();
+        assert!(!unloaded);
+        assert_eq!(slept, budget);
+        assert_eq!(queries, 5);
+
+        // A failed launchd query is not a reason to keep waiting.
+        let mut slept = Duration::ZERO;
+        let error = wait_for_launchd_unload(
+            || Err("Проверка launchd (код Some(1)): denied".to_string()),
+            |d| slept += d,
+            budget,
+            poll,
+        )
+        .unwrap_err();
+        assert!(error.contains("denied"));
+        assert_eq!(slept, Duration::ZERO);
+
+        assert!(LAUNCHD_UNLOAD_BUDGET >= Duration::from_secs(10));
+        assert!(LAUNCHD_UNLOAD_POLL < LAUNCHD_UNLOAD_BUDGET);
+    }
+
+    #[test]
+    fn kickstart_failures_name_the_load_step() {
+        let mut logs: Vec<String> = Vec::new();
+        load_mac_job_with(
+            |args| match args[0] {
+                "kickstart" => Err("timed out".to_string()),
+                _ => Ok(LaunchctlOutcome {
+                    success: true,
+                    stderr: String::new(),
+                }),
+            },
+            |msg| logs.push(msg.to_string()),
+        )
+        .unwrap();
+        assert_eq!(logs.len(), 1, "{logs:?}");
+        assert!(logs[0].contains("(после bootstrap): timed out"), "{logs:?}");
+
+        let mut logs: Vec<String> = Vec::new();
+        load_mac_job_with(
+            |args| match args[0] {
+                "bootstrap" => Ok(LaunchctlOutcome {
+                    success: false,
+                    stderr: "Bootstrap failed: 5".into(),
+                }),
+                "kickstart" => Err("timed out".to_string()),
+                _ => Ok(LaunchctlOutcome {
+                    success: true,
+                    stderr: String::new(),
+                }),
+            },
+            |msg| logs.push(msg.to_string()),
+        )
+        .unwrap();
+        assert!(
+            logs.iter().any(|l| l.contains("(после load -w): timed out")),
+            "{logs:?}"
+        );
     }
 
     #[test]
@@ -1949,11 +2083,15 @@ where
                 Ok(kout) if !kout.success => {
                     let detail = kout.stderr.trim();
                     if !detail.is_empty() {
-                        log(&format!("launchctl kickstart -k {target}: {detail}"));
+                        log(&format!(
+                            "launchctl kickstart -k {target} (после bootstrap): {detail}"
+                        ));
                     }
                 }
                 Err(err) => {
-                    log(&format!("launchctl kickstart -k {target}: {err}"));
+                    log(&format!(
+                        "launchctl kickstart -k {target} (после bootstrap): {err}"
+                    ));
                 }
                 _ => {}
             }
@@ -1969,13 +2107,19 @@ where
     let fallback = run(&["load", "-w", LAUNCHD_PLIST])
         .map_err(|e| format!("launchctl load failed: {e}"))?;
     if fallback.success {
-        if let Ok(kout) = run(&["kickstart", "-k", &target]) {
-            if !kout.success && !kout.stderr.trim().is_empty() {
+        match run(&["kickstart", "-k", &target]) {
+            Ok(kout) if !kout.success && !kout.stderr.trim().is_empty() => {
                 log(&format!(
-                    "launchctl kickstart -k {target}: {}",
+                    "launchctl kickstart -k {target} (после load -w): {}",
                     kout.stderr.trim()
                 ));
             }
+            Err(err) => {
+                log(&format!(
+                    "launchctl kickstart -k {target} (после load -w): {err}"
+                ));
+            }
+            _ => {}
         }
         Ok(())
     } else {
