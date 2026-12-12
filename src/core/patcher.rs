@@ -574,19 +574,24 @@ fn cli_arm64_plan_details_target(bytes: &[u8], offset: usize, section_size: usiz
 /// cases are counted from patched bytes.
 #[cfg(test)]
 fn core_edit_touches_login(bytes: &[u8], core_offsets: &[usize], login_found: &[usize]) -> bool {
-    core_edit_touches_arm64_gates(bytes, core_offsets, login_found, &[])
+    let edits: Vec<_> = core_offsets
+        .iter()
+        .map(|&offset| (offset, MGR_GATE_ARM64_FIX))
+        .collect();
+    core_edit_touches_arm64_gates(bytes, &edits, login_found, &[])
 }
 
+/// Each core edit carries the exact bytes its variant writes.
 fn core_edit_touches_arm64_gates(
     bytes: &[u8],
-    core_offsets: &[usize],
+    core_edits: &[(usize, &[u8])],
     login_found: &[usize],
     plan_found: &[usize],
 ) -> bool {
     const LOGIN_LEN: usize = 20;
     const PLAN_LEN: usize = 40;
-    core_offsets.iter().any(|&edit| {
-        let edit_end = edit + MGR_GATE_ARM64_FIX.len();
+    core_edits.iter().any(|&(edit, fix)| {
+        let edit_end = edit + fix.len();
         if login_found
             .iter()
             .any(|&login| login < edit_end && edit < login + LOGIN_LEN)
@@ -604,10 +609,10 @@ fn core_edit_touches_arm64_gates(
         };
         let mut window = window.to_vec();
         let at = edit - start;
-        if window.len() < at + MGR_GATE_ARM64_FIX.len() {
+        if window.len() < at + fix.len() {
             return true;
         }
-        window[at..at + MGR_GATE_ARM64_FIX.len()].copy_from_slice(MGR_GATE_ARM64_FIX);
+        window[at..at + fix.len()].copy_from_slice(fix);
         regex_cli_arm64_orig().is_match(&window)
             || regex_cli_arm64_patched().is_match(&window)
             || regex_cli_arm64_plan_orig().is_match(&window)
@@ -622,6 +627,7 @@ fn plan_arm64_cli<'a>(
 ) -> Result<Plan<'a>, String> {
     let mut output = Cow::Borrowed(data);
     let (mut core_stock, mut core_patched) = (0, 0);
+    let mut core_x3_total = 0;
     let (mut login_stock, mut login_patched) = (0, 0);
     let (mut plan_stock, mut plan_patched) = (0, 0);
     let mut login_details_addr: Option<i64> = None;
@@ -638,10 +644,14 @@ fn plan_arm64_cli<'a>(
         let plan_patched_found: Vec<_> = regex_cli_arm64_plan_patched().find_iter(bytes).collect();
         let core_stock_found: Vec<_> = regex_mgr_arm64_orig().find_iter(bytes).collect();
         let core_patched_found: Vec<_> = regex_mgr_arm64_patched().find_iter(bytes).collect();
+        let core_x3_stock_found: Vec<_> = regex_mgr_arm64_x3_orig().find_iter(bytes).collect();
+        let core_x3_patched_found: Vec<_> = regex_mgr_arm64_x3_patched().find_iter(bytes).collect();
         if !section.address().is_multiple_of(4)
             || core_stock_found
                 .iter()
                 .chain(&core_patched_found)
+                .chain(&core_x3_stock_found)
+                .chain(&core_x3_patched_found)
                 .any(|m| !m.start().is_multiple_of(4))
         {
             return Err("Некорректные переходы или выравнивание agy ARM64; файл не изменён".into());
@@ -669,6 +679,7 @@ fn plan_arm64_cli<'a>(
             found.iter().map(|m| m.start()).collect()
         };
         let core_offsets = starts(&core_stock_found);
+        let core_x3_offsets = starts(&core_x3_stock_found);
         if mode == Mode::Count {
             let login_found: Vec<usize> = starts(&login_stock_found)
                 .into_iter()
@@ -678,12 +689,22 @@ fn plan_arm64_cli<'a>(
                 .into_iter()
                 .chain(starts(&plan_patched_found))
                 .collect();
-            if core_edit_touches_arm64_gates(bytes, &core_offsets, &login_found, &plan_found) {
+            let core_edits: Vec<(usize, &[u8])> = core_offsets
+                .iter()
+                .map(|&offset| (offset, MGR_GATE_ARM64_FIX))
+                .chain(
+                    core_x3_offsets
+                        .iter()
+                        .map(|&offset| (offset, MGR_GATE_ARM64_X3_FIX)),
+                )
+                .collect();
+            if core_edit_touches_arm64_gates(bytes, &core_edits, &login_found, &plan_found) {
                 // Rare overlap: count from the patched bytes, as patching does.
                 return plan_arm64_cli(file, data, Mode::Apply);
             }
         }
         let core_sites = (core_offsets, core_patched_found.len());
+        let core_x3_sites = (core_x3_offsets, core_x3_patched_found.len());
         let login_sites: Sites = (starts(&login_stock_found), login_patched_found.len());
         let plan_sites: Sites = (starts(&plan_stock_found), plan_patched_found.len());
         let (stock, patched) = rewrite_sites(
@@ -695,10 +716,21 @@ fn plan_arm64_cli<'a>(
             1,
             mode,
         )?;
-        core_stock += stock;
-        core_patched += patched;
+        let (x3_stock, x3_patched) = rewrite_sites(
+            &mut output,
+            range.clone(),
+            core_x3_sites,
+            MGR_GATE_ARM64_X3_FIX,
+            0,
+            1,
+            mode,
+        )?;
+        let core_stock_sites = stock + x3_stock;
+        core_stock += core_stock_sites;
+        core_patched += patched + x3_patched;
+        core_x3_total += x3_stock + x3_patched;
         // Re-search sign-in and plan gates in the bytes after a core edit.
-        let login_sites = if stock > 0 && mode == Mode::Apply {
+        let login_sites = if core_stock_sites > 0 && mode == Mode::Apply {
             pair_sites(
                 section_bytes(&output, &range)?,
                 regex_cli_arm64_orig(),
@@ -718,7 +750,7 @@ fn plan_arm64_cli<'a>(
         )?;
         login_stock += l_stock;
         login_patched += l_patched;
-        let plan_sites = if (stock > 0 || l_stock > 0) && mode == Mode::Apply {
+        let plan_sites = if (core_stock_sites > 0 || l_stock > 0) && mode == Mode::Apply {
             pair_sites(
                 section_bytes(&output, &range)?,
                 regex_cli_arm64_plan_orig(),
@@ -762,7 +794,9 @@ fn plan_arm64_cli<'a>(
         data: output,
         changes: core_stock + login_stock + plan_stock,
         existing: core_patched + login_patched + plan_patched,
-        profile: if plan_total == 1 {
+        profile: if core_x3_total == 1 {
+            "agy-arm64-v4"
+        } else if plan_total == 1 {
             "agy-arm64-v3"
         } else {
             "agy-arm64-v2"
@@ -997,6 +1031,7 @@ fn known_profile(name: &str) -> Option<&'static str> {
         "agy-arm64-v1" => Some("agy-arm64-v1"),
         "agy-arm64-v2" => Some("agy-arm64-v2"),
         "agy-arm64-v3" => Some("agy-arm64-v3"),
+        "agy-arm64-v4" => Some("agy-arm64-v4"),
         "agy-x64-long-v1" => Some("agy-x64-long-v1"),
         "agy-x64-long-v2" => Some("agy-x64-long-v2"),
         "agy-x64-cli-hub-v3" => Some("agy-x64-cli-hub-v3"),
@@ -1659,6 +1694,7 @@ fn has_any_patched_signature_in(file: &object::File<'_>, data: &[u8]) -> bool {
     let patterns = [
         regex_mgr_x64_patched(),
         regex_mgr_arm64_patched(),
+        regex_mgr_arm64_x3_patched(),
         regex_cli_arm64_patched(),
         regex_cli_arm64_plan_patched(),
         regex_cli_x64_long_patched(),
@@ -2672,8 +2708,14 @@ mod tests {
     }
 
     const ARM64_CORE: &[u8] = b"\x03\x20\x40\x39\xa3\x01\x00\x36\xe3\x13\x48\xa9\x03\x10\x06\xa9";
+    // CLI 1.5.30+ validator gate with the result in X3 and the flag in W4.
+    const ARM64_CORE_X3: &[u8] =
+        b"\x64\x20\x40\x39\xa4\x01\x00\x36\xe4\x17\x4a\xa9\x64\x14\x06\xa9";
     const ARM64_LOGIN: &[u8] =
         b"\x01\x03\x00\xb5\x60\x02\x00\xb4\x02\x20\x40\x39\x22\x02\x00\x37\xf4\xff\xff\x97";
+    // Consumer-plan gate; its BL at +36 targets 32, as does ARM64_LOGIN's BL.
+    const ARM64_PLAN: &[u8] = b"\xc1\x01\x00\xb5\x80\x01\x00\xb4\x03\x20\x40\x39\x43\x01\x00\x37\xfa\xbb\x40\xf9\x40\x03\x40\xf9\x00\x00\x3f\xd6\x80\x00\x00\x37\xe0\x43\x40\xf9\xdf\xff\xff\x97";
+    const ARM64_PLAN_OFFSET: usize = 128;
     const ARM64_LOGIN_OFFSET: usize = 64;
 
     fn arm64_cli_fixture(core: &[u8]) -> Vec<u8> {
@@ -2867,20 +2909,12 @@ mod tests {
         //   +28 (156): TBNZ W0, #0, +0x10 (172) -> 0x37000080
         //   +32 (160): LDR  X0, [SP, #0x80] -> 0xf94043e0
         //   +36 (164): BL   32 (-33*4 = -132) -> 0x97ffffdf
-        let plan_insns: [u32; 10] = [
-            0xb50001c1, 0xb4000180, 0x39402003, 0x37000143, 0xf940bbfa, 0xf9400340, 0xd63f0000,
-            0x37000080, 0xf94043e0, 0x97ffffdf,
-        ];
-        let mut plan_bytes = Vec::with_capacity(40);
-        for insn in plan_insns {
-            plan_bytes.extend_from_slice(&insn.to_le_bytes());
-        }
         let mut code = vec![0u8; 256];
         code[..ARM64_CORE.len()].copy_from_slice(ARM64_CORE);
         code[ARM64_LOGIN_OFFSET..ARM64_LOGIN_OFFSET + ARM64_LOGIN.len()]
             .copy_from_slice(ARM64_LOGIN);
-        let plan_offset = 128usize;
-        code[plan_offset..plan_offset + plan_bytes.len()].copy_from_slice(&plan_bytes);
+        let plan_offset = ARM64_PLAN_OFFSET;
+        code[plan_offset..plan_offset + ARM64_PLAN.len()].copy_from_slice(ARM64_PLAN);
         let stock = macho_fixture(&code, 0x0100000c);
 
         let patched = plan_binary(&stock, TargetKind::AgyCli).unwrap();
@@ -2920,6 +2954,46 @@ mod tests {
     }
 
     #[test]
+    fn arm64_v4_patches_1_5_30_core_login_and_plan_gates() {
+        // CLI 1.5.30 keeps the eligibility result in X3 (W4 flag) in the
+        // validator, while the sign-in and consumer-plan gates are unchanged.
+        let mut stock = arm64_cli_fixture(ARM64_CORE_X3);
+        stock[512 + ARM64_PLAN_OFFSET..512 + ARM64_PLAN_OFFSET + ARM64_PLAN.len()]
+            .copy_from_slice(ARM64_PLAN);
+        let patched = plan_binary(&stock, TargetKind::AgyCli).unwrap();
+        assert_eq!(patched.profile, "agy-arm64-v4");
+        assert_eq!((patched.changes, patched.existing), (3, 0));
+        assert_eq!(&patched.data[512..520], MGR_GATE_ARM64_X3_FIX);
+        assert_eq!(
+            &patched.data[512 + ARM64_LOGIN_OFFSET + CLI_GATE_ARM64_FIX_AT
+                ..512 + ARM64_LOGIN_OFFSET + CLI_GATE_ARM64_FIX_AT + 4],
+            CLI_GATE_ARM64_FIX
+        );
+        assert_eq!(
+            &patched.data[512 + ARM64_PLAN_OFFSET + CLI_GATE_ARM64_PLAN_FIX_AT
+                ..512 + ARM64_PLAN_OFFSET + CLI_GATE_ARM64_PLAN_FIX_AT + 4],
+            CLI_GATE_ARM64_PLAN_FIX
+        );
+        let counted = plan_binary_mode(&stock, TargetKind::AgyCli, false, Mode::Count).unwrap();
+        assert_eq!((counted.changes, counted.existing), (3, 0));
+        assert!(matches!(counted.data, Cow::Borrowed(_)));
+        let repeated = plan_binary(&patched.data, TargetKind::AgyCli).unwrap();
+        assert_eq!(repeated.profile, "agy-arm64-v4");
+        assert_eq!((repeated.changes, repeated.existing), (0, 3));
+        assert_eq!(repeated.data, patched.data);
+        // Two different core gates in one executable are ambiguous.
+        let mut ambiguous = stock.clone();
+        ambiguous[512 + 32..512 + 32 + ARM64_CORE.len()].copy_from_slice(ARM64_CORE);
+        assert!(plan_binary(&ambiguous, TargetKind::AgyCli).is_err());
+        // Linux smart-rollback signature check sees the patched X3 core gate.
+        let mut core_only = stock.clone();
+        core_only[512..512 + MGR_GATE_ARM64_X3_FIX.len()].copy_from_slice(MGR_GATE_ARM64_X3_FIX);
+        let parsed = object::File::parse(core_only.as_slice()).unwrap();
+        assert!(has_any_patched_signature_in(&parsed, &core_only));
+        assert_eq!(known_profile("agy-arm64-v4"), Some("agy-arm64-v4"));
+    }
+
+    #[test]
     #[ignore = "set AGY_ARM64_FIXTURE to an extracted official agy binary"]
     fn official_arm64_cli_fixture_patches_login_and_migrates_v1() {
         let path = std::path::PathBuf::from(std::env::var("AGY_ARM64_FIXTURE").unwrap());
@@ -2931,7 +3005,10 @@ mod tests {
         if let Ok(expected_profile) = std::env::var("AGY_ARM64_EXPECTED_PROFILE") {
             assert_eq!(patched.profile, expected_profile);
         }
-        let plan_count = usize::from(patched.profile == "agy-arm64-v3");
+        let plan_count = usize::from(matches!(
+            patched.profile.as_str(),
+            "agy-arm64-v3" | "agy-arm64-v4"
+        ));
         let total = 2 + plan_count;
         assert_eq!((patched.changes, patched.existing), (total, 0));
         let counted = plan_binary_mode(&stock, TargetKind::AgyCli, false, Mode::Count).unwrap();
@@ -2950,6 +3027,11 @@ mod tests {
                 let at = start + m.start();
                 expected[at..at + MGR_GATE_ARM64_FIX.len()].copy_from_slice(MGR_GATE_ARM64_FIX);
             }
+            for m in regex_mgr_arm64_x3_orig().find_iter(bytes) {
+                let at = start + m.start();
+                expected[at..at + MGR_GATE_ARM64_X3_FIX.len()]
+                    .copy_from_slice(MGR_GATE_ARM64_X3_FIX);
+            }
             for m in regex_cli_arm64_orig().find_iter(bytes) {
                 let at = start + m.start() + CLI_GATE_ARM64_FIX_AT;
                 expected[at..at + CLI_GATE_ARM64_FIX.len()].copy_from_slice(CLI_GATE_ARM64_FIX);
@@ -2963,21 +3045,29 @@ mod tests {
         // No other bytes, including nil/error branches and Mach-O metadata, change.
         assert_eq!(patched.data, expected);
         drop(expected);
-        let legacy = plan_binary_with_cli_profile(&stock, TargetKind::AgyCli, true).unwrap();
-        assert_eq!((legacy.changes, legacy.existing), (1, 0));
-        let upgrade = plan_binary(&legacy.data, TargetKind::AgyCli).unwrap();
-        assert_eq!((upgrade.changes, upgrade.existing), (1 + plan_count, 1));
-        assert_eq!(upgrade.data, patched.data);
+        // A v1 core-only patch can only exist on binaries with the older core
+        // signature; the 1.5.30+ X3 variant has no legacy migration path.
+        let legacy = plan_binary_with_cli_profile(&stock, TargetKind::AgyCli, true).ok();
+        if let Some(legacy) = &legacy {
+            assert_eq!((legacy.changes, legacy.existing), (1, 0));
+            let upgrade = plan_binary(&legacy.data, TargetKind::AgyCli).unwrap();
+            assert_eq!((upgrade.changes, upgrade.existing), (1 + plan_count, 1));
+            assert_eq!(upgrade.data, patched.data);
+        }
         let repeated = plan_binary(&patched.data, TargetKind::AgyCli).unwrap();
         assert_eq!((repeated.changes, repeated.existing), (0, total));
         assert_eq!(repeated.data, patched.data);
-        drop(upgrade);
         drop(repeated);
         drop(patched);
 
         // Use disposable official Mach-O files so macOS CI also exercises the
         // actual codesign path and rollback, rather than signing synthetic data.
-        for migrate in [false, true] {
+        let migrations: &[bool] = if legacy.is_some() {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        for &migrate in migrations {
             let dir = tempfile::tempdir().unwrap();
             let target = FoundTarget {
                 path: dir.path().join("agy"),
@@ -2991,6 +3081,7 @@ mod tests {
                 fs::set_permissions(&target.path, fs::Permissions::from_mode(0o755)).unwrap();
             }
             if migrate {
+                let legacy = legacy.as_ref().unwrap();
                 let signed =
                     prepare_for_write(&target.path, legacy.data.to_vec(), target.kind).unwrap();
                 journal::apply(&target.path, Some(&stock), &signed, "agy-arm64-v1").unwrap();

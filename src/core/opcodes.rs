@@ -13,6 +13,16 @@ pub const MGR_GATE_ARM64_PATCHED_REGEX: &str =
     r"(?s-u)\x23\x00\x80\x52\x03\x20\x00\x39(?:....){1,2}\x03\x10\x06\xa9";
 pub const MGR_GATE_ARM64_FIX: &[u8] = b"\x23\x00\x80\x52\x03\x20\x00\x39";
 
+/// CLI 1.5.30+ validator gate: the eligibility result is kept in X3 and the
+/// flag is loaded into W4 (LDRB W4,[X3,#8], TBZ W4,#0, ...,
+/// STP X4,X5,[X3,#0x60]) instead of X0/W3. The branch is replaced by a store
+/// of the constant 1 back into the same object, as in the older variant.
+pub const MGR_GATE_ARM64_X3_ORIG_REGEX: &str =
+    r"(?s-u)\x64\x20\x40\x39[\x04\x24\x44\x64\x84\xa4\xc4\xe4]..\x36(?:....){1,2}\x64\x14\x06\xa9";
+pub const MGR_GATE_ARM64_X3_PATCHED_REGEX: &str =
+    r"(?s-u)\x24\x00\x80\x52\x64\x20\x00\x39(?:....){1,2}\x64\x14\x06\xa9";
+pub const MGR_GATE_ARM64_X3_FIX: &[u8] = b"\x24\x00\x80\x52\x64\x20\x00\x39";
+
 /// CLI sign-in: CBNZ X1 (error), CBZ X0 (nil result), LDRB W2,[X0,#8],
 /// TBNZ W2,#0 (eligible), BL (ineligibility details). The two success
 /// branches must share a forward target; the patcher validates all targets.
@@ -76,6 +86,16 @@ pub fn regex_mgr_arm64_orig() -> &'static BytesRegex {
 pub fn regex_mgr_arm64_patched() -> &'static BytesRegex {
     static RE: OnceLock<BytesRegex> = OnceLock::new();
     RE.get_or_init(|| BytesRegex::new(MGR_GATE_ARM64_PATCHED_REGEX).expect("Valid regex"))
+}
+#[inline]
+pub fn regex_mgr_arm64_x3_orig() -> &'static BytesRegex {
+    static RE: OnceLock<BytesRegex> = OnceLock::new();
+    RE.get_or_init(|| BytesRegex::new(MGR_GATE_ARM64_X3_ORIG_REGEX).expect("Valid regex"))
+}
+#[inline]
+pub fn regex_mgr_arm64_x3_patched() -> &'static BytesRegex {
+    static RE: OnceLock<BytesRegex> = OnceLock::new();
+    RE.get_or_init(|| BytesRegex::new(MGR_GATE_ARM64_X3_PATCHED_REGEX).expect("Valid regex"))
 }
 #[inline]
 pub fn regex_cli_arm64_orig() -> &'static BytesRegex {
