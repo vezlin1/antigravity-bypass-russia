@@ -69,6 +69,14 @@ pub fn guarded_write_file(
     super::guarded_io::replace(path, expected, after)
 }
 
+pub fn guarded_write_file_with_open_files(
+    path: &Path,
+    expected: Option<&[u8]>,
+    after: Option<&[u8]>,
+) -> Result<(), String> {
+    super::guarded_io::replace_with_open_files(path, expected, after)
+}
+
 pub fn recover_pending(path: &Path) -> Result<(), String> {
     super::guarded_io::recover_pending(path)
 }

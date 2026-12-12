@@ -19,6 +19,7 @@ fn help_lists_the_main_commands() {
     let help = String::from_utf8_lossy(&output.stdout);
     for command in [
         "unlock",
+        "patch-cli",
         "rollback",
         "status",
         "diagnostics",

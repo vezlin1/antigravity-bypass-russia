@@ -14,6 +14,7 @@ fn print_help() {
         Команды:\n\
           unlock        Включить обход (файлы приложения и DNS)\n\
           patch-files   Патч поддерживаемых файлов [необязательный путь]\n\
+          patch-cli     Патч agy без прав администратора [необязательный путь]\n\
           dns           Настройка SmartDNS / NRPT обхода\n\
           tune          Оптимизация сетевого стека TCP (Window Auto-Tuning, 512KB)\n\
           diagnostics   DNS, проверка TLS/сертификата и HTTP (без входа в аккаунт)\n\
@@ -96,6 +97,7 @@ fn main() {
             | "report"
             | "unlock"
             | "patch-files"
+            | "patch-cli"
             | "dns"
             | "rollback"
             | "restore"
@@ -108,7 +110,7 @@ fn main() {
     if args.len()
         > if matches!(
             command,
-            "patch-files" | "rollback" | "restore" | "report" | "doctor"
+            "patch-files" | "patch-cli" | "rollback" | "restore" | "report" | "doctor"
         ) {
             3
         } else {
@@ -144,6 +146,27 @@ fn main() {
         let directory = args.get(2).map(std::path::Path::new);
         let ok = ui::menu::handle_save_diagnostics(directory);
         std::process::exit(if ok { 0 } else { 1 });
+    }
+    if command == "patch-cli" {
+        let path = args
+            .get(2)
+            .map(|path| system::env::expand_env_vars(path))
+            .unwrap_or_else(|| system::env::expand_env_vars("~/.local/bin/agy"));
+        let target = core::detector::FoundTarget {
+            path,
+            kind: core::detector::TargetKind::AgyCli,
+            name: "agy".into(),
+        };
+        match core::patcher::patch_cli_target(&target) {
+            Ok(outcome) => {
+                println!("{outcome}");
+                return;
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
     }
     system::ensure_admin();
     if !system::check_single_instance() {

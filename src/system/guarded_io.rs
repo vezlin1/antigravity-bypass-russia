@@ -364,7 +364,15 @@ pub(super) fn replace(
     expected: Option<&[u8]>,
     after: Option<&[u8]>,
 ) -> Result<(), String> {
-    replace_with(path, expected, after, |_| {})
+    replace_with_options(path, expected, after, |_| {}, false)
+}
+
+pub(super) fn replace_with_open_files(
+    path: &Path,
+    expected: Option<&[u8]>,
+    after: Option<&[u8]>,
+) -> Result<(), String> {
+    replace_with_options(path, expected, after, |_| {}, true)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -375,11 +383,22 @@ enum Stage {
     Cleanup,
 }
 
+#[cfg(test)]
 fn replace_with(
     path: &Path,
     expected: Option<&[u8]>,
     after: Option<&[u8]>,
+    hook: impl FnMut(Stage),
+) -> Result<(), String> {
+    replace_with_options(path, expected, after, hook, false)
+}
+
+fn replace_with_options(
+    path: &Path,
+    expected: Option<&[u8]>,
+    after: Option<&[u8]>,
     mut hook: impl FnMut(Stage),
+    allow_open_files: bool,
 ) -> Result<(), String> {
     recover_pending(path)?;
     let name = file_marker(path).to_string_lossy();
@@ -442,7 +461,7 @@ fn replace_with(
     hook(Stage::Claimed);
     let result: Result<(), String> = (|| {
         #[cfg(target_os = "macos")]
-        {
+        if !allow_open_files {
             super::file_lock::wait_for_other_holders(&[captured.clone()])?;
         }
         #[cfg(unix)]

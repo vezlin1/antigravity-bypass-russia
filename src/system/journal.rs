@@ -1,5 +1,5 @@
 //! Exact, content-addressed backups. A changed upstream file is never overwritten on rollback.
-use super::fs_utils::{guarded_write_file, recover_pending};
+use super::fs_utils::{guarded_write_file, guarded_write_file_with_open_files, recover_pending};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -128,7 +128,16 @@ pub fn apply(
     after: &[u8],
     profile: &str,
 ) -> Result<(), String> {
-    apply_impl(path, before, after, profile, false)
+    apply_impl(path, before, after, profile, false, false)
+}
+
+pub fn apply_with_open_files(
+    path: &Path,
+    before: Option<&[u8]>,
+    after: &[u8],
+    profile: &str,
+) -> Result<(), String> {
+    apply_impl(path, before, after, profile, false, true)
 }
 
 /// Upgrade an existing patch without silently backing up partial patched bytes
@@ -139,7 +148,16 @@ pub fn apply_continuing(
     after: &[u8],
     profile: &str,
 ) -> Result<(), String> {
-    apply_impl(path, Some(before), after, profile, true)
+    apply_impl(path, Some(before), after, profile, true, false)
+}
+
+pub fn apply_continuing_with_open_files(
+    path: &Path,
+    before: &[u8],
+    after: &[u8],
+    profile: &str,
+) -> Result<(), String> {
+    apply_impl(path, Some(before), after, profile, true, true)
 }
 
 fn apply_impl(
@@ -148,6 +166,7 @@ fn apply_impl(
     after: &[u8],
     profile: &str,
     require_continuation: bool,
+    allow_open_files: bool,
 ) -> Result<(), String> {
     let current = read_optional(path)?;
     if current.as_deref() != before {
@@ -213,7 +232,11 @@ fn apply_impl(
     )?;
     // The guarded write compares the file with `before` under its lock, so a
     // change during backup preparation is still refused without another read.
-    guarded_write_file(path, before, Some(after))
+    if allow_open_files {
+        guarded_write_file_with_open_files(path, before, Some(after))
+    } else {
+        guarded_write_file(path, before, Some(after))
+    }
 }
 
 fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {

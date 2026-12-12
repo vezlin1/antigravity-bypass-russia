@@ -1540,11 +1540,24 @@ fn verified_legacy_cli_backup(path: &Path, current: &[u8]) -> Option<Vec<u8>> {
 }
 
 pub fn patch_target(target: &FoundTarget) -> Result<PatchOutcome, String> {
+    patch_target_with_open_files(target, false)
+}
+
+/// macOS atomically replaces the executable, so existing processes keep their
+/// old inode while new processes launch the patched file.
+pub fn patch_cli_target(target: &FoundTarget) -> Result<PatchOutcome, String> {
+    patch_target_with_open_files(target, cfg!(target_os = "macos"))
+}
+
+fn patch_target_with_open_files(
+    target: &FoundTarget,
+    allow_open_files: bool,
+) -> Result<PatchOutcome, String> {
     let _guard = operation_guard();
     forget_cached_states();
     #[cfg(target_os = "macos")]
     let target = &resolve_target(target)?;
-    let result = patch_target_locked(target);
+    let result = patch_target_locked(target, allow_open_files);
     forget_cached_states();
     #[cfg(target_os = "macos")]
     prune_bundle_transactions(target);
@@ -1595,7 +1608,7 @@ fn unchanged_outcome(
     }
 }
 
-fn patch_target_locked(target: &FoundTarget) -> Result<PatchOutcome, String> {
+fn patch_target_locked(target: &FoundTarget, allow_open_files: bool) -> Result<PatchOutcome, String> {
     crate::system::fs_utils::recover_pending(&target.path)?;
     ensure_not_symlink(&target.path)?;
     #[cfg(target_os = "macos")]
@@ -1625,7 +1638,9 @@ fn patch_target_locked(target: &FoundTarget) -> Result<PatchOutcome, String> {
         && p.as_ref().is_some_and(|p| p.changes > 0 && p.existing > 0);
     let mut require_continuation = false;
     if legacy_x64_error.is_some() || partial_cli {
-        ensure_file_closed(&target.path)?;
+        if !allow_open_files {
+            ensure_file_closed(&target.path)?;
+        }
         #[cfg(target_os = "macos")]
         crate::system::macos_app::check_unapproved_quarantine(&target.path)?;
         #[cfg(target_os = "macos")]
@@ -1658,11 +1673,19 @@ fn patch_target_locked(target: &FoundTarget) -> Result<PatchOutcome, String> {
             if fresh.existing != 0 {
                 return Err("Backup agy не содержит исходный файл; запись отменена".into());
             }
-            crate::system::fs_utils::guarded_write_file(
-                &target.path,
-                Some(&before),
-                Some(&original),
-            )?;
+            if allow_open_files {
+                crate::system::fs_utils::guarded_write_file_with_open_files(
+                    &target.path,
+                    Some(&before),
+                    Some(&original),
+                )?;
+            } else {
+                crate::system::fs_utils::guarded_write_file(
+                    &target.path,
+                    Some(&before),
+                    Some(&original),
+                )?;
+            }
             before = original;
             p = Some(fresh);
         }
@@ -1671,14 +1694,22 @@ fn patch_target_locked(target: &FoundTarget) -> Result<PatchOutcome, String> {
     if p.changes == 0 {
         return unchanged_outcome(p.existing, target, &before);
     }
-    ensure_file_closed(&target.path)?;
+    if !allow_open_files {
+        ensure_file_closed(&target.path)?;
+    }
     #[cfg(target_os = "macos")]
     crate::system::macos_app::check_unapproved_quarantine(&target.path)?;
     #[cfg(target_os = "macos")]
     crate::system::macos_app::check_write_access(&target.path)?;
     let after = prepare_for_write(&target.path, p.data.into_owned(), target.kind)?;
     if require_continuation {
-        journal::apply_continuing(&target.path, &before, &after, &p.profile)?;
+        if allow_open_files {
+            journal::apply_continuing_with_open_files(&target.path, &before, &after, &p.profile)?;
+        } else {
+            journal::apply_continuing(&target.path, &before, &after, &p.profile)?;
+        }
+    } else if allow_open_files {
+        journal::apply_with_open_files(&target.path, Some(&before), &after, &p.profile)?;
     } else {
         journal::apply(&target.path, Some(&before), &after, &p.profile)?;
     }
@@ -3420,6 +3451,25 @@ mod tests {
                 PatchOutcome::Changed(if migrate { 1 + plan_count } else { total })
             );
             assert_eq!(patch_target(&target).unwrap(), PatchOutcome::AlreadyPatched);
+            assert_eq!(restore_target(&target).unwrap(), PatchOutcome::Restored);
+            assert_eq!(fs::read(&target.path).unwrap(), stock);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let target = FoundTarget {
+                path: dir.path().join("agy"),
+                kind: TargetKind::AgyCli,
+                name: "agy".into(),
+            };
+            fs::write(&target.path, &stock).unwrap();
+            let holder = fs::File::open(&target.path).unwrap();
+            assert!(patch_target(&target).is_err());
+            assert_eq!(
+                patch_cli_target(&target).unwrap(),
+                PatchOutcome::Changed(total)
+            );
+            drop(holder);
             assert_eq!(restore_target(&target).unwrap(), PatchOutcome::Restored);
             assert_eq!(fs::read(&target.path).unwrap(), stock);
         }

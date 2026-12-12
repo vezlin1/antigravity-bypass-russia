@@ -26,6 +26,38 @@
 
 ---
 
+## Локальный автопатч agy на macOS ARM64
+
+В этом форке доступен профиль `agy-arm64-v4` для официального CLI 1.5.30. Дополнительная пользовательская команда `patch-cli` не запрашивает права администратора. Поддерживаются атомарный патч при открытых сессиях, повторный запуск и точный откат по резервной копии.
+
+```bash
+cargo build --locked --release
+./target/release/antigravity-bypass-russia patch-cli ~/.local/bin/agy
+```
+
+Для автоматического восстановления патча после обновления `agy`:
+
+```bash
+./scripts/install_agy_autopatch.sh
+```
+
+Установщик создаёт LaunchAgent `local.agypatcher`: он реагирует на замену `~/.local/bin/agy` и повторяет проверку каждые 5 минут. При неизвестной сигнатуре файл не изменяется, а уведомление предлагает добавить новый профиль. Журнал находится в `~/Library/Logs/AgyAutopatch/events.log`.
+
+Отключение автопатча:
+
+```bash
+./scripts/install_agy_autopatch.sh --uninstall
+```
+
+Проверка профиля на официальном бинарнике:
+
+```bash
+AGY_ARM64_FIXTURE=/path/to/antigravity AGY_ARM64_EXPECTED_PROFILE=agy-arm64-v4 \
+  cargo test --locked --bin antigravity-bypass-russia -- official_arm64_cli_fixture --ignored --nocapture
+```
+
+---
+
 ## 💡 Что это такое
 
 Утилита убирает ошибки **«User is ineligible»** и **«Location not supported»** в
