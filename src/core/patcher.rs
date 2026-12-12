@@ -574,7 +574,7 @@ fn cli_arm64_plan_details_target(bytes: &[u8], offset: usize, section_size: usiz
 /// cases are counted from patched bytes.
 #[cfg(test)]
 fn core_edit_touches_login(bytes: &[u8], core_offsets: &[usize], login_found: &[usize]) -> bool {
-    core_edit_touches_arm64_gates(bytes, core_offsets, login_found, &[])
+    core_edit_touches_arm64_gates(bytes, core_offsets, login_found, &[], MGR_GATE_ARM64_FIX)
 }
 
 fn core_edit_touches_arm64_gates(
@@ -582,11 +582,12 @@ fn core_edit_touches_arm64_gates(
     core_offsets: &[usize],
     login_found: &[usize],
     plan_found: &[usize],
+    fix: &[u8],
 ) -> bool {
     const LOGIN_LEN: usize = 20;
     const PLAN_LEN: usize = 40;
     core_offsets.iter().any(|&edit| {
-        let edit_end = edit + MGR_GATE_ARM64_FIX.len();
+        let edit_end = edit + fix.len();
         if login_found
             .iter()
             .any(|&login| login < edit_end && edit < login + LOGIN_LEN)
@@ -604,10 +605,10 @@ fn core_edit_touches_arm64_gates(
         };
         let mut window = window.to_vec();
         let at = edit - start;
-        if window.len() < at + MGR_GATE_ARM64_FIX.len() {
+        if window.len() < at + fix.len() {
             return true;
         }
-        window[at..at + MGR_GATE_ARM64_FIX.len()].copy_from_slice(MGR_GATE_ARM64_FIX);
+        window[at..at + fix.len()].copy_from_slice(fix);
         regex_cli_arm64_orig().is_match(&window)
             || regex_cli_arm64_patched().is_match(&window)
             || regex_cli_arm64_plan_orig().is_match(&window)
@@ -626,6 +627,7 @@ fn plan_arm64_cli<'a>(
     let (mut plan_stock, mut plan_patched) = (0, 0);
     let mut login_details_addr: Option<i64> = None;
     let mut plan_details_addr: Option<i64> = None;
+    let core_v2 = arm64_cli_core_v2_gate(file, data)?;
     for section in file.sections().filter(|s| s.kind() == SectionKind::Text) {
         let Some((offset, size)) = section.file_range() else {
             continue;
@@ -668,7 +670,18 @@ fn plan_arm64_cli<'a>(
         let starts = |found: &[regex::bytes::Match<'_>]| -> Vec<usize> {
             found.iter().map(|m| m.start()).collect()
         };
-        let core_offsets = starts(&core_stock_found);
+        let mut core_offsets = starts(&core_stock_found);
+        let mut core_existing = core_patched_found.len();
+        let mut core_fix: &[u8] = MGR_GATE_ARM64_FIX;
+        // v1 found nothing anywhere: use the shape-matched gate of this section.
+        if let Some(gate) = core_v2.as_ref().filter(|gate| range.contains(&gate.offset)) {
+            if gate.patched {
+                core_existing += 1;
+            } else {
+                core_offsets.push(gate.offset - range.start);
+            }
+            core_fix = &gate.fix;
+        }
         if mode == Mode::Count {
             let login_found: Vec<usize> = starts(&login_stock_found)
                 .into_iter()
@@ -678,23 +691,22 @@ fn plan_arm64_cli<'a>(
                 .into_iter()
                 .chain(starts(&plan_patched_found))
                 .collect();
-            if core_edit_touches_arm64_gates(bytes, &core_offsets, &login_found, &plan_found) {
+            if core_edit_touches_arm64_gates(
+                bytes,
+                &core_offsets,
+                &login_found,
+                &plan_found,
+                core_fix,
+            ) {
                 // Rare overlap: count from the patched bytes, as patching does.
                 return plan_arm64_cli(file, data, Mode::Apply);
             }
         }
-        let core_sites = (core_offsets, core_patched_found.len());
+        let core_sites = (core_offsets, core_existing);
         let login_sites: Sites = (starts(&login_stock_found), login_patched_found.len());
         let plan_sites: Sites = (starts(&plan_stock_found), plan_patched_found.len());
-        let (stock, patched) = rewrite_sites(
-            &mut output,
-            range.clone(),
-            core_sites,
-            MGR_GATE_ARM64_FIX,
-            0,
-            1,
-            mode,
-        )?;
+        let (stock, patched) =
+            rewrite_sites(&mut output, range.clone(), core_sites, core_fix, 0, 1, mode)?;
         core_stock += stock;
         core_patched += patched;
         // Re-search sign-in and plan gates in the bytes after a core edit.
@@ -762,7 +774,9 @@ fn plan_arm64_cli<'a>(
         data: output,
         changes: core_stock + login_stock + plan_stock,
         existing: core_patched + login_patched + plan_patched,
-        profile: if plan_total == 1 {
+        profile: if core_v2.is_some() {
+            "agy-arm64-v4"
+        } else if plan_total == 1 {
             "agy-arm64-v3"
         } else {
             "agy-arm64-v2"
@@ -804,8 +818,9 @@ fn arm64_mov_one(word: u32) -> Option<u32> {
 }
 
 /// Decodes `TBZ Wt, #0, #imm` and returns the byte delta from the instruction.
+/// The mask covers `b5:b40`, so only a test of bit 0 (the flag) is accepted.
 fn arm64_tbz_flag(word: u32, flag: u32) -> Option<i32> {
-    if (word & 0x7F00_0000) != 0x3600_0000 || (word & 0x1F) != flag {
+    if (word & 0xFFF8_0000) != 0x3600_0000 || (word & 0x1F) != flag {
         return None;
     }
     let mut imm = ((word >> 5) & 0x3FFF) as i32;
@@ -898,6 +913,47 @@ fn arm64_core_gates(bytes: &[u8], base: usize) -> Vec<Arm64CoreGate> {
     gates
 }
 
+/// Stock and patched shape-matched core gates in all executable sections,
+/// with absolute file offsets.
+fn arm64_core_v2_gates(
+    file: &object::File<'_>,
+    data: &[u8],
+) -> Result<Vec<Arm64CoreGate>, String> {
+    let mut gates = Vec::new();
+    for section in file.sections().filter(|s| s.kind() == SectionKind::Text) {
+        let Some((offset, size)) = section.file_range() else {
+            continue;
+        };
+        let range = section_range(offset, size)?;
+        gates.extend(arm64_core_gates(section_bytes(data, &range)?, range.start));
+    }
+    Ok(gates)
+}
+
+/// The ARM64 CLI core gate located by instruction shape, used only when no
+/// byte-locked v1 site exists in any executable section. CLI 1.5.30 (built
+/// with App 2.40) moved the flag from W3/X0 to W4/X3 exactly as the 2.40
+/// language server did.
+fn arm64_cli_core_v2_gate(
+    file: &object::File<'_>,
+    data: &[u8],
+) -> Result<Option<Arm64CoreGate>, String> {
+    for section in file.sections().filter(|s| s.kind() == SectionKind::Text) {
+        let Some((offset, size)) = section.file_range() else {
+            continue;
+        };
+        let bytes = section_bytes(data, &section_range(offset, size)?)?;
+        if regex_mgr_arm64_orig().is_match(bytes) || regex_mgr_arm64_patched().is_match(bytes) {
+            return Ok(None);
+        }
+    }
+    let mut gates = arm64_core_v2_gates(file, data)?;
+    if gates.len() > 1 {
+        return Err("Неоднозначная проверка авторизации agy ARM64; файл не изменён".into());
+    }
+    Ok(gates.pop())
+}
+
 /// Patches the language server's personal-auth gate. The byte-locked v1
 /// profile runs first; if it finds nothing, the same gate is located through
 /// its instruction relations and patched with the equivalent register pair.
@@ -926,17 +982,7 @@ fn plan_arm64_language_server<'a>(
             profile: "core-arm64-v1".into(),
         });
     }
-    let mut gates = Vec::new();
-    for section in file.sections().filter(|s| s.kind() == SectionKind::Text) {
-        let Some((offset, size)) = section.file_range() else {
-            continue;
-        };
-        let range = section_range(offset, size)?;
-        gates.extend(arm64_core_gates(
-            section_bytes(&output, &range)?,
-            usize::try_from(offset).map_err(|_| "Некорректное смещение секции")?,
-        ));
-    }
+    let gates = arm64_core_v2_gates(file, &output)?;
     let gate = match gates.as_slice() {
         [] => {
             return Err(format!(
@@ -1176,6 +1222,7 @@ fn known_profile(name: &str) -> Option<&'static str> {
         "agy-arm64-v1" => Some("agy-arm64-v1"),
         "agy-arm64-v2" => Some("agy-arm64-v2"),
         "agy-arm64-v3" => Some("agy-arm64-v3"),
+        "agy-arm64-v4" => Some("agy-arm64-v4"),
         "agy-x64-long-v1" => Some("agy-x64-long-v1"),
         "agy-x64-long-v2" => Some("agy-x64-long-v2"),
         "agy-x64-cli-hub-v3" => Some("agy-x64-cli-hub-v3"),
@@ -3080,6 +3127,10 @@ mod tests {
         let mut wrong_base = stock.clone();
         wrong_base[512 + 12..512 + 16].copy_from_slice(&0xA906_1444u32.to_le_bytes());
         assert!(plan_binary(&wrong_base, TargetKind::LanguageServer).is_err());
+        // Only a test of bit 0 (the eligibility flag) qualifies: TBZ W4, #3.
+        let mut other_bit = stock.clone();
+        other_bit[512 + 4..512 + 8].copy_from_slice(&0x3618_01a4u32.to_le_bytes());
+        assert!(plan_binary(&other_bit, TargetKind::LanguageServer).is_err());
         // A second gate is ambiguous and must not be patched.
         let mut duplicate = stock.clone();
         duplicate[512 + 64..512 + 64 + ARM64_CORE_V2.len()].copy_from_slice(ARM64_CORE_V2);
@@ -3153,13 +3204,77 @@ mod tests {
     }
 
     #[test]
+    fn arm64_v4_patches_1_5_30_shape_matched_core_login_and_plan_gates() {
+        // CLI 1.5.30 carries the 2.40 language-server register allocation in
+        // its core gate (flag in W4, result in X3); login and plan are as in v3.
+        let plan_insns: [u32; 10] = [
+            0xb50001c1, 0xb4000180, 0x39402003, 0x37000143, 0xf940bbfa, 0xf9400340, 0xd63f0000,
+            0x37000080, 0xf94043e0, 0x97ffffdf,
+        ];
+        let plan_bytes: Vec<u8> = plan_insns.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let mut code = vec![0u8; 256];
+        code[..ARM64_CORE_V2.len()].copy_from_slice(ARM64_CORE_V2);
+        code[ARM64_LOGIN_OFFSET..ARM64_LOGIN_OFFSET + ARM64_LOGIN.len()]
+            .copy_from_slice(ARM64_LOGIN);
+        let plan_offset = 128usize;
+        code[plan_offset..plan_offset + plan_bytes.len()].copy_from_slice(&plan_bytes);
+        let stock = macho_fixture(&code, 0x0100000c);
+
+        let patched = plan_binary(&stock, TargetKind::AgyCli).unwrap();
+        assert_eq!(patched.profile, "agy-arm64-v4");
+        assert_eq!((patched.changes, patched.existing), (3, 0));
+        assert_eq!(&patched.data[512..520], ARM64_CORE_V2_FIX);
+        assert_eq!(&patched.data[520..528], &stock[520..528]);
+        assert_eq!(
+            &patched.data[512 + plan_offset + CLI_GATE_ARM64_PLAN_FIX_AT
+                ..512 + plan_offset + CLI_GATE_ARM64_PLAN_FIX_AT + 4],
+            CLI_GATE_ARM64_PLAN_FIX
+        );
+        let counted = plan_binary_mode(&stock, TargetKind::AgyCli, false, Mode::Count).unwrap();
+        assert_eq!((counted.changes, counted.existing), (3, 0));
+        assert!(matches!(counted.data, Cow::Borrowed(_)));
+        let repeated = plan_binary(&patched.data, TargetKind::AgyCli).unwrap();
+        assert_eq!(repeated.profile, "agy-arm64-v4");
+        assert_eq!((repeated.changes, repeated.existing), (0, 3));
+        assert_eq!(repeated.data, patched.data);
+        let parsed = object::File::parse(patched.data.as_ref()).unwrap();
+        assert!(has_any_patched_signature_in(&parsed, &patched.data));
+        assert_eq!(known_profile("agy-arm64-v4"), Some("agy-arm64-v4"));
+        // The byte-locked v1 profile never applied to this build.
+        assert!(plan_binary_with_cli_profile(&stock, TargetKind::AgyCli, true).is_err());
+        // A missing sign-in gate still makes the build unsupported.
+        let mut no_login = code.clone();
+        no_login[ARM64_LOGIN_OFFSET..ARM64_LOGIN_OFFSET + ARM64_LOGIN.len()].fill(0);
+        assert!(plan_binary(&macho_fixture(&no_login, 0x0100000c), TargetKind::AgyCli).is_err());
+        // Two shape-matched core gates are ambiguous and nothing is written.
+        let mut duplicate = code.clone();
+        duplicate[208..208 + ARM64_CORE_V2.len()].copy_from_slice(ARM64_CORE_V2);
+        assert!(plan_binary(&macho_fixture(&duplicate, 0x0100000c), TargetKind::AgyCli).is_err());
+        // A byte-locked v1 gate anywhere keeps the v3 profile (no v2 fallback).
+        let mut mixed = code.clone();
+        mixed[208..208 + ARM64_CORE.len()].copy_from_slice(ARM64_CORE);
+        let mixed = macho_fixture(&mixed, 0x0100000c);
+        let mixed = plan_binary(&mixed, TargetKind::AgyCli).unwrap();
+        assert_eq!(mixed.profile, "agy-arm64-v3");
+        assert_eq!(&mixed.data[512..528], &code[..16]);
+    }
+
+    #[test]
     #[ignore = "set AGY_CORE_FIXTURE to an extracted Antigravity language_server"]
-    fn official_core_arm64_fixture_patches_the_current_gate() {
+    fn official_core_fixture_patches_the_current_gate() {
         let path = std::path::PathBuf::from(std::env::var("AGY_CORE_FIXTURE").unwrap());
         let stock = fs::read(&path).unwrap();
+        let architecture = object::File::parse(stock.as_slice())
+            .unwrap()
+            .architecture();
         let patched = plan_binary(&stock, TargetKind::LanguageServer).unwrap();
-        let expected = std::env::var("AGY_CORE_EXPECTED_PROFILE")
-            .unwrap_or_else(|_| "core-arm64-v2".to_string());
+        let expected = std::env::var("AGY_CORE_EXPECTED_PROFILE").unwrap_or_else(|_| {
+            match architecture {
+                Architecture::X86_64 => "core-x64-v1",
+                _ => "core-arm64-v2",
+            }
+            .to_string()
+        });
         assert_eq!(patched.profile, expected);
         assert_eq!((patched.changes, patched.existing), (1, 0));
         let changed: Vec<usize> = stock
@@ -3171,17 +3286,30 @@ mod tests {
             .collect();
         assert!(!changed.is_empty(), "the gate must be rewritten");
         let first = changed[0];
-        assert_eq!(first % 4, 0);
-        assert!(
-            changed.iter().all(|&index| index < first + 8),
-            "only the eight gate bytes may change"
-        );
-        let expected_fix: &[u8] = if patched.profile == "core-arm64-v2" {
-            ARM64_CORE_V2_FIX
+        let fix_len = if architecture == Architecture::X86_64 {
+            MGR_GATE_X64_FIX.len()
         } else {
-            MGR_GATE_ARM64_FIX
+            assert_eq!(first % 4, 0);
+            8
         };
-        assert_eq!(&patched.data[first..first + 8], expected_fix);
+        assert!(
+            changed.iter().all(|&index| index < first + fix_len),
+            "only the gate bytes may change"
+        );
+        let fix = &patched.data[first..first + fix_len];
+        match patched.profile.as_str() {
+            "core-x64-v1" => assert_eq!(fix, MGR_GATE_X64_FIX),
+            "core-arm64-v1" => assert_eq!(fix, MGR_GATE_ARM64_FIX),
+            "core-arm64-v2" => {
+                let word = |k: usize| u32::from_le_bytes(fix[k * 4..k * 4 + 4].try_into().unwrap());
+                let flag = arm64_mov_one(word(0)).expect("MOV Wt, #1");
+                assert!(
+                    arm64_strb_flag(word(1), flag).is_some(),
+                    "STRB Wt, [Xb, #8]"
+                );
+            }
+            other => panic!("unexpected profile {other}"),
+        }
         let repeated = plan_binary(&patched.data, TargetKind::LanguageServer).unwrap();
         assert_eq!((repeated.changes, repeated.existing), (0, 1));
         assert_eq!(repeated.data, patched.data);
@@ -3203,7 +3331,13 @@ mod tests {
         if let Ok(expected_profile) = std::env::var("AGY_ARM64_EXPECTED_PROFILE") {
             assert_eq!(patched.profile, expected_profile);
         }
-        let plan_count = usize::from(patched.profile == "agy-arm64-v3");
+        let plan_count = usize::from(matches!(
+            patched.profile.as_str(),
+            "agy-arm64-v3" | "agy-arm64-v4"
+        ));
+        // v4 builds (CLI 1.5.30+) have no byte-locked v1 core gate, so the
+        // v1 patch could never have been applied to them.
+        let has_v1_core = patched.profile != "agy-arm64-v4";
         let total = 2 + plan_count;
         assert_eq!((patched.changes, patched.existing), (total, 0));
         let counted = plan_binary_mode(&stock, TargetKind::AgyCli, false, Mode::Count).unwrap();
@@ -3231,25 +3365,38 @@ mod tests {
                 expected[at..at + CLI_GATE_ARM64_PLAN_FIX.len()]
                     .copy_from_slice(CLI_GATE_ARM64_PLAN_FIX);
             }
+            if !has_v1_core {
+                let gates = arm64_core_gates(bytes, start);
+                assert_eq!(gates.len(), 1, "exactly one shape-matched core gate");
+                assert!(!gates[0].patched);
+                let at = gates[0].offset;
+                expected[at..at + 8].copy_from_slice(&gates[0].fix);
+            }
         }
         // No other bytes, including nil/error branches and Mach-O metadata, change.
         assert_eq!(patched.data, expected);
         drop(expected);
-        let legacy = plan_binary_with_cli_profile(&stock, TargetKind::AgyCli, true).unwrap();
-        assert_eq!((legacy.changes, legacy.existing), (1, 0));
-        let upgrade = plan_binary(&legacy.data, TargetKind::AgyCli).unwrap();
-        assert_eq!((upgrade.changes, upgrade.existing), (1 + plan_count, 1));
-        assert_eq!(upgrade.data, patched.data);
+        let legacy = has_v1_core
+            .then(|| plan_binary_with_cli_profile(&stock, TargetKind::AgyCli, true).unwrap());
+        if let Some(legacy) = &legacy {
+            assert_eq!((legacy.changes, legacy.existing), (1, 0));
+            let upgrade = plan_binary(&legacy.data, TargetKind::AgyCli).unwrap();
+            assert_eq!((upgrade.changes, upgrade.existing), (1 + plan_count, 1));
+            assert_eq!(upgrade.data, patched.data);
+        } else {
+            assert!(plan_binary_with_cli_profile(&stock, TargetKind::AgyCli, true).is_err());
+        }
         let repeated = plan_binary(&patched.data, TargetKind::AgyCli).unwrap();
         assert_eq!((repeated.changes, repeated.existing), (0, total));
+        assert_eq!(repeated.profile, patched.profile);
         assert_eq!(repeated.data, patched.data);
-        drop(upgrade);
         drop(repeated);
         drop(patched);
 
         // Use disposable official Mach-O files so macOS CI also exercises the
         // actual codesign path and rollback, rather than signing synthetic data.
-        for migrate in [false, true] {
+        let migrations: &[bool] = if has_v1_core { &[false, true] } else { &[false] };
+        for &migrate in migrations {
             let dir = tempfile::tempdir().unwrap();
             let target = FoundTarget {
                 path: dir.path().join("agy"),
@@ -3263,6 +3410,7 @@ mod tests {
                 fs::set_permissions(&target.path, fs::Permissions::from_mode(0o755)).unwrap();
             }
             if migrate {
+                let legacy = legacy.as_ref().unwrap();
                 let signed =
                     prepare_for_write(&target.path, legacy.data.to_vec(), target.kind).unwrap();
                 journal::apply(&target.path, Some(&stock), &signed, "agy-arm64-v1").unwrap();
@@ -3459,6 +3607,34 @@ mod tests {
         }
         data
     }
+    #[test]
+    fn x64_language_server_gate_with_wide_stack_displacement_is_patched() {
+        // App 2.40 (Windows, Linux and macOS x64) loads the result from
+        // [rsp+0x90], which needs a 32-bit displacement.
+        let code = b"\x80\x78\x08\x00\x74\x47\x48\x8b\x94\x24\x90\x00\x00\x00\x48\x89\x50\x60";
+        let stock = pe_fixture(code, 0x8664);
+        let patched = plan_binary(&stock, TargetKind::LanguageServer).unwrap();
+        assert_eq!(patched.profile, "core-x64-v1");
+        assert_eq!((patched.changes, patched.existing), (1, 0));
+        assert_eq!(&patched.data[512..518], MGR_GATE_X64_FIX);
+        assert_eq!(&patched.data[518..512 + code.len()], &code[6..]);
+        let repeated = plan_binary(&patched.data, TargetKind::LanguageServer).unwrap();
+        assert_eq!((repeated.changes, repeated.existing), (0, 1));
+        assert_eq!(repeated.data, patched.data);
+        let parsed = object::File::parse(stock.as_slice()).unwrap();
+        assert!(!has_any_patched_signature_in(&parsed, &stock));
+        let parsed = object::File::parse(patched.data.as_ref()).unwrap();
+        assert!(has_any_patched_signature_in(&parsed, &patched.data));
+        // A 32-bit displacement is accepted only with an [rsp+disp32] SIB load.
+        let mut not_stack = *code;
+        not_stack[8] = 0x90; // mov rdx, [rax+disp32]
+        assert!(plan_binary(&pe_fixture(&not_stack, 0x8664), TargetKind::LanguageServer).is_err());
+        // Old 8-bit and new 32-bit forms in one file are still ambiguous.
+        let old = b"\x80\x78\x08\x00\x74\x0a\x48\x8b\x44\x24\x20\x48\x89\x44\x60";
+        let both = pe_fixture(&[code.as_slice(), old.as_slice()].concat(), 0x8664);
+        assert!(plan_binary(&both, TargetKind::LanguageServer).is_err());
+    }
+
     #[test]
     fn pe_architecture_code_sections_and_exact_rollback() {
         let code = b"\x80\x78\x08\x00\x74\x0a\x48\x8b\x44\x24\x20\x48\x89\x44\x60";

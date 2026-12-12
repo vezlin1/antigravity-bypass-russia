@@ -167,7 +167,7 @@ def main():
         checks = [(check_historical, (root, args.target, *item)) for item in FIXTURES]
         for release_key, x64_profile, arm64_profile, x64_gates in (
             ("previous", "agy-x64-backend-v4", "agy-arm64-v2", 1),
-            ("current", "agy-x64-backend-v5", "agy-arm64-v3", 2),
+            ("current", "agy-x64-backend-v5", "agy-arm64-v4", 2),
         ):
             for platform, manifest in pinned[release_key]["cli"].items():
                 # macOS transaction tests invoke codesign, which cannot sign PE/ELF.

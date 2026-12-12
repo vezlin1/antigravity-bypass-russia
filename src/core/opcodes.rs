@@ -2,9 +2,14 @@ use regex::bytes::Regex as BytesRegex;
 use regex::Regex as StrRegex;
 use std::sync::OnceLock;
 
-pub const MGR_GATE_X64_ORIG_REGEX: &str = r"(?s-u)\x80\x78\x08\x00\x74.\x48\x8b.\x24.\x48\x89.\x60";
-pub const MGR_GATE_X64_PATCHED_REGEX: &str =
-    r"(?s-u)\xc6\x40\x08\x01\x90\x90\x48\x8b.\x24.\x48\x89.\x60";
+/// `cmp byte [rax+8],0; je` before the result store
+/// `mov r64,[rsp+disp]; mov [rax+0x60],r64`. Go encodes the stack load with an
+/// 8-bit displacement while the slot fits (`48 8b 54 24 78`, App 2.39 and
+/// older) and with a 32-bit one once the frame grows (`48 8b 94 24 90 00 00 00`,
+/// App 2.40 on Windows, Linux and macOS x64). Only the first six bytes are
+/// rewritten, so both forms share the same fix.
+pub const MGR_GATE_X64_ORIG_REGEX: &str = r"(?s-u)\x80\x78\x08\x00\x74.\x48\x8b(?:.\x24.|[\x84\x8c\x94\x9c\xa4\xac\xb4\xbc]\x24....)\x48\x89.\x60";
+pub const MGR_GATE_X64_PATCHED_REGEX: &str = r"(?s-u)\xc6\x40\x08\x01\x90\x90\x48\x8b(?:.\x24.|[\x84\x8c\x94\x9c\xa4\xac\xb4\xbc]\x24....)\x48\x89.\x60";
 pub const MGR_GATE_X64_FIX: &[u8] = b"\xc6\x40\x08\x01\x90\x90";
 
 pub const MGR_GATE_ARM64_ORIG_REGEX: &str =
