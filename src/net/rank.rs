@@ -1527,17 +1527,25 @@ mod tests {
             ("host-c", 80),
             ("host-d", 10),
         ];
-        let started = Instant::now();
+        // Count overlapping workers instead of timing the run: a wall-clock
+        // bound is too tight for loaded CI runners (macOS took 227ms against
+        // a 220ms limit).
+        let active = std::sync::atomic::AtomicUsize::new(0);
+        let peak = std::sync::atomic::AtomicUsize::new(0);
         let results = run_parallel_ordered(&items, |&(name, delay_ms)| {
+            use std::sync::atomic::Ordering::SeqCst;
+            let now = active.fetch_add(1, SeqCst) + 1;
+            peak.fetch_max(now, SeqCst);
             std::thread::sleep(Duration::from_millis(delay_ms));
+            active.fetch_sub(1, SeqCst);
             name
         });
-        // Sequential sum is 230ms; parallel should complete close to max (120ms).
+        // Results keep input order even though host-a finishes last.
         assert_eq!(results, ["host-a", "host-b", "host-c", "host-d"]);
+        let peak = peak.into_inner();
         assert!(
-            started.elapsed() < Duration::from_millis(220),
-            "expected parallel execution, took {:?}",
-            started.elapsed()
+            peak >= 2,
+            "expected parallel execution, peak workers {peak}"
         );
     }
 
