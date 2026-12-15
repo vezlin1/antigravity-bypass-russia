@@ -1524,8 +1524,12 @@ pub fn handle_browser_web() {
     if crate::net::web_gateway::is_running() {
         match crate::net::web_gateway::stop_detached() {
             Ok(true) => println!("  {} Веб-маршрут для браузера выключен. Сайты снова идут напрямую.", mark(Tone::Ok)),
-            Ok(false) => println!("  {} Шлюз не был запущен через эту программу; выключите его вручную или он остановится вместе с системой.", mark(Tone::Error)),
+            Ok(false) => println!("  {} Не удалось остановить шлюз; закройте процесс вручную.", mark(Tone::Error)),
             Err(error) => println!("  {} {error}", mark(Tone::Error)),
+        }
+        match crate::net::web_gateway::set_autostart(false) {
+            Ok(()) => println!("  {} Автозапуск при входе в Windows снят.", mark(Tone::Ok)),
+            Err(error) => println!("  {} Автозапуск снять не удалось: {error}", mark(Tone::Error)),
         }
         pause();
         return;
@@ -1538,6 +1542,10 @@ pub fn handle_browser_web() {
         return;
     }
     println!("  {} Локальный шлюз запущен: 127.0.0.1:47613", mark(Tone::Ok));
+    match crate::net::web_gateway::set_autostart(true) {
+        Ok(()) => println!("  {} Автозапуск включён: шлюз поднимется сам при входе в Windows.", mark(Tone::Ok)),
+        Err(error) => println!("  {} Автозапуск не включился: {error}. Шлюз работает до перезагрузки.", mark(Tone::Error)),
+    }
     println!();
     println!("  {}", paint(Tone::Ok, "═══ ОДИН РАЗ: установите расширение в браузер ═══"));
     println!("  {}", paint(Tone::Accent, "Без расширения ничего не откроется — браузер не знает о шлюзе."));

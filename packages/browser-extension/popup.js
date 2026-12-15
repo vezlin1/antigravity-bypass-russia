@@ -1,12 +1,25 @@
 "use strict";
+// Status dot: green — gateway reachable and route applied; red — user wants
+// the route but the gateway is down; gray — user turned the route off.
 (async () => {
-  const el = document.getElementById("st");
-  const { active = false } = await chrome.storage.local.get("active");
-  if (active) {
-    el.textContent = "Работает: маршрут через локальный шлюз.";
-    el.className = "ok";
+  const dot = document.getElementById("dot");
+  const st = document.getElementById("st");
+  const btn = document.getElementById("toggle");
+  const { active = false, userEnabled = true } = await chrome.storage.local.get(["active", "userEnabled"]);
+  if (!userEnabled) {
+    dot.className = "dot off";
+    st.textContent = "Выключено.";
+  } else if (active) {
+    dot.className = "dot ok";
+    st.textContent = "Работает: маршрут через локальный шлюз.";
   } else {
-    el.textContent = "Шлюз недоступен. Включите обход в Antigravity Bypass Russia.";
-    el.className = "down";
+    dot.className = "dot down";
+    st.textContent = "Шлюз недоступен. Включите обход (пункт 8) или пункт [1].";
   }
+  btn.textContent = userEnabled ? "Выключить" : "Включить";
+  btn.onclick = async () => {
+    const next = !userEnabled;
+    await chrome.storage.local.set({ userEnabled: next });
+    window.close();
+  };
 })();

@@ -86,36 +86,101 @@ pub fn start_detached() -> Result<(), String> {
     Ok(())
 }
 
-/// Stops a gateway started by [`start_detached`]. Service-mode gateways stop
-/// together with the DNS service and are not touched here.
+/// Stops a gateway started by [`start_detached`]. Also stops a gateway this
+/// program did not start (autostart at logon, a moved or updated exe): those
+/// leave no pid file, so the port owner is used as the fallback.
 pub fn stop_detached() -> Result<bool, String> {
     let pid_path = pid_file();
     let pid = match std::fs::read_to_string(&pid_path) {
         Ok(text) => text.trim().to_string(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error.to_string()),
     };
-    let stopped = if pid.parse::<u32>().is_ok() {
-        #[cfg(windows)]
-        {
-            let mut cmd = std::process::Command::new("taskkill");
-            cmd.args(["/PID", &pid, "/T", "/F"]);
-            crate::system::process::no_window(&mut cmd);
-            match cmd.output() {
-                Ok(o) => o.status.success(),
-                Err(_) => false,
-            }
+    let mut stopped = false;
+    if let Ok(pid) = pid.parse::<u32>() {
+        stopped |= kill_pid(&pid);
+    }
+    // A gateway without a pid file: only the listen port identifies it, and
+    // that port belongs to nothing else — it is ours.
+    if !stopped {
+        if let Some(owner) = port_owner_pid() {
+            stopped |= kill_pid(&owner);
         }
-        #[cfg(not(windows))]
-        {
-            let _ = &pid;
-            false
-        }
-    } else {
-        false
-    };
+    }
     let _ = std::fs::remove_file(&pid_path);
     Ok(stopped && !is_running())
+}
+
+fn kill_pid(pid: &u32) -> bool {
+    #[cfg(windows)]
+    {
+        let mut cmd = std::process::Command::new("taskkill");
+        cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
+        crate::system::process::no_window(&mut cmd);
+        matches!(cmd.output(), Ok(o) if o.status.success())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// The PID listening on the gateway port, found through netstat. Used only
+/// when no pid file exists.
+fn port_owner_pid() -> Option<u32> {
+    let mut cmd = std::process::Command::new("netstat");
+    cmd.arg("-ano");
+    #[cfg(windows)]
+    crate::system::process::no_window(&mut cmd);
+    let output = cmd.output().ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    // `TCP    127.0.0.1:47613    0.0.0.0:0    LISTENING    <pid>`
+    text.lines()
+        .filter(|line| line.contains("LISTENING") && line.contains(":47613 "))
+        .filter_map(|line| line.split_whitespace().last())
+        .filter_map(|pid| pid.parse::<u32>().ok())
+        .next()
+}
+
+/// Per-logon autostart of the standalone gateway, written under HKCU: no
+/// admin rights are needed and the entry stays with the user profile.
+const RUN_KEY_PATH: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const RUN_VALUE_NAME: &str = "AntigravityBypassRussiaWeb";
+
+fn run_value_data() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    Ok(format!("\"{}\" --web-gateway", exe.display()))
+}
+
+pub fn autostart_enabled() -> bool {
+    let mut cmd = std::process::Command::new("reg");
+    cmd.args(["query", RUN_KEY_PATH, "/v", RUN_VALUE_NAME]);
+    #[cfg(windows)]
+    crate::system::process::no_window(&mut cmd);
+    matches!(cmd.output(), Ok(o) if o.status.success())
+}
+
+/// Enables or disables the per-logon autostart. A stale entry (the exe has
+/// moved) is fixed simply by enabling again: the value is overwritten.
+pub fn set_autostart(enable: bool) -> Result<(), String> {
+    let mut cmd = std::process::Command::new("reg");
+    if enable {
+        cmd.args(["add", RUN_KEY_PATH, "/v", RUN_VALUE_NAME, "/t", "REG_SZ", "/d", &run_value_data()?]);
+    } else {
+        cmd.args(["delete", RUN_KEY_PATH, "/v", RUN_VALUE_NAME, "/f"]);
+    }
+    #[cfg(windows)]
+    crate::system::process::no_window(&mut cmd);
+    match cmd.output() {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(format!(
+            "{}: {}",
+            String::from_utf8_lossy(&o.stderr).trim(),
+            String::from_utf8_lossy(&o.stdout).trim()
+        )),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 fn pid_file() -> std::path::PathBuf {
@@ -336,5 +401,11 @@ mod tests {
             reply.starts_with("HTTP/1.1 200") || reply.starts_with("HTTP/1.1 502"),
             "unexpected reply: {reply}"
         );
+
+        // The accept loop is live; the port owner must be discoverable even
+        // without a pid file (the kill-the-stray-gateway fallback). Another
+        // gateway may legitimately own the port during the test, so only
+        // discoverability is asserted.
+        assert!(port_owner_pid().is_some(), "port owner not found through netstat");
     }
 }

@@ -29,8 +29,9 @@ function pacScript(hosts) {
 }
 
 async function apply() {
+  const { userEnabled = true } = await chrome.storage.local.get("userEnabled");
   const status = await fetchStatus();
-  if (!status.active || !status.hosts.length) {
+  if (!userEnabled || !status.active || !status.hosts.length) {
     await chrome.proxy.settings.clear({ scope: "regular_only" }).catch(() => {});
     await chrome.storage.local.set({ active: false });
     return;
@@ -49,4 +50,8 @@ chrome.runtime.onStartup.addListener(apply);
 chrome.alarms.create(REFRESH_ALARM, { periodInMinutes: 1 });
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === REFRESH_ALARM) apply();
+});
+// The popup toggle flips userEnabled; reapply immediately, not on the next tick.
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && changes.userEnabled) apply();
 });
