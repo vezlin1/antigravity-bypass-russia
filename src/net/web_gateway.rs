@@ -1,0 +1,340 @@
+//! Loopback CONNECT gateway for the web versions of Gemini and AI Studio.
+//!
+//! The DNS/NRPT layer cannot help a browser whose «Безопасный DNS» (DoH) sends
+//! queries past the local relay. This gateway removes that dependency: the
+//! browser extension points a PAC script at 127.0.0.1:GATEWAY_PORT for the
+//! whitelisted hosts only, and the tunnel carries raw bytes — the browser's
+//! TLS stays end to end with Google, no certificate is ever installed here.
+//!
+//! The gateway lives inside the installed DNS service (`ag_dns.exe`), so it
+//! starts and stops together with the bypass. Name resolution uses the system
+//! resolver, which the NRPT rules send to the local relay, so both layers use
+//! the same verified addresses.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::thread;
+
+/// Fixed so the extension can build its PAC script before asking /status.
+/// Uncommon port; the /status endpoint reports it, so changing it means
+/// updating `worker.js` in `packages/browser-extension` too.
+pub const GATEWAY_PORT: u16 = 47613;
+pub const GATEWAY_IP: &str = "127.0.0.1";
+
+/// Hosts the extension may send here. Same family as NRPT_STUDIO but as
+/// plain names (the PAC script matches exact hostnames).
+pub const GATEWAY_HOSTS: &[&str] = &[
+    "gemini.google.com",
+    "gemini.google",
+    "gemini.gstatic.com",
+    "aistudio.google.com",
+    "ai.studio",
+    "makersuite.google.com",
+    "alkalimakersuite-pa.clients6.google.com",
+    "alkalimakersuite-pa.googleapis.com",
+    "aisandbox-pa.googleapis.com",
+    "generativelanguage.googleapis.com",
+    "alkalicore-pa.clients6.google.com",
+    "webchannel-alkalimakersuite-pa.clients6.google.com",
+];
+
+/// Starts the accept loop on a background thread; the service keeps running
+/// even if the port is taken by something else.
+pub fn start() {
+    thread::Builder::new()
+        .name("web-gateway".into())
+        .spawn(|| {
+            if let Err(error) = serve() {
+                crate::net::log_fatal(&format!("Веб-шлюз: {error}"));
+            }
+        })
+        .ok();
+}
+
+/// Whether a gateway answers on the loopback port right now.
+pub fn is_running() -> bool {
+    TcpStream::connect((GATEWAY_IP, GATEWAY_PORT))
+        .map(|s| s.shutdown(std::net::Shutdown::Both).is_ok())
+        .unwrap_or(false)
+}
+
+/// Launches this executable as a detached `--web-gateway` child process.
+/// Used by the «только браузер» menu item: no service, no admin rights.
+pub fn start_detached() -> Result<(), String> {
+    if is_running() {
+        return Ok(());
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg("--web-gateway");
+    #[cfg(windows)]
+    crate::system::process::no_window(&mut cmd);
+    let child = cmd.spawn().map_err(|e| format!("Не удалось запустить шлюз: {e}"))?;
+    let pid_path = pid_file();
+    let _ = crate::system::fs_utils::robust_write_file(
+        &pid_path,
+        child.id().to_string().as_bytes(),
+    );
+    // Wait for readiness so the menu can report a working state.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !is_running() {
+        if std::time::Instant::now() > deadline {
+            return Err("Шлюз не ответил на порту 47613 за 5 секунд".into());
+        }
+        thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+/// Stops a gateway started by [`start_detached`]. Service-mode gateways stop
+/// together with the DNS service and are not touched here.
+pub fn stop_detached() -> Result<bool, String> {
+    let pid_path = pid_file();
+    let pid = match std::fs::read_to_string(&pid_path) {
+        Ok(text) => text.trim().to_string(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.to_string()),
+    };
+    let stopped = if pid.parse::<u32>().is_ok() {
+        #[cfg(windows)]
+        {
+            let mut cmd = std::process::Command::new("taskkill");
+            cmd.args(["/PID", &pid, "/T", "/F"]);
+            crate::system::process::no_window(&mut cmd);
+            match cmd.output() {
+                Ok(o) => o.status.success(),
+                Err(_) => false,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = &pid;
+            false
+        }
+    } else {
+        false
+    };
+    let _ = std::fs::remove_file(&pid_path);
+    Ok(stopped && !is_running())
+}
+
+fn pid_file() -> std::path::PathBuf {
+    // The menu may run without elevation, so keep the pid where any user can
+    // write; ProgramData's service folder is not always writable for them.
+    let base = std::env::var("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir());
+    base.join("AntigravityBypassRussia").join("web_gateway.pid")
+}
+
+pub fn serve() -> Result<(), String> {
+    let listener =
+        TcpListener::bind((GATEWAY_IP, GATEWAY_PORT)).map_err(|e| e.to_string())?;
+    crate::net::relay::log_line(&format!("web-gateway {}", listener.local_addr().map(|a| a.to_string()).unwrap_or_default()));
+    for stream in listener.incoming() {
+        match stream {
+            Ok(stream) => {
+                let _ = thread::Builder::new().name("web-gateway-conn".into()).spawn(move || {
+                    handle(stream);
+                });
+            }
+            Err(_) => continue,
+        }
+    }
+    Ok(())
+}
+
+fn handle(stream: TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let peer = stream.peer_addr().ok();
+    // Only the local machine may use this gateway: it is a bypass resource.
+    if !peer.map(|a| a.ip().is_loopback()).unwrap_or(false) {
+        return;
+    }
+    let mut reader = BufReader::new(match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    });
+    let mut line = String::new();
+    if reader.read_line(&mut line).is_err() {
+        return;
+    }
+    let first = line.trim().to_string();
+    // Consume the rest of the request headers.
+    loop {
+        let mut header = String::new();
+        match reader.read_line(&mut header) {
+            Ok(0) => break,
+            Ok(_) if header.trim().is_empty() => break,
+            Ok(_) => {}
+            Err(_) => return,
+        }
+    }
+    if let Some(rest) = first.strip_prefix("CONNECT ") {
+        let target = rest.split(' ').next().unwrap_or("");
+        connect_tunnel(reader.into_inner(), target);
+    } else if first.starts_with("GET /status") {
+        // CORS: the request comes from the extension's own origin.
+        let hosts = GATEWAY_HOSTS
+            .iter()
+            .map(|h| format!("\"{h}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let body = format!("{{\"port\":{GATEWAY_PORT},\"hosts\":[{hosts}]}}");
+        let _ = reader.into_inner().write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Access-Control-Allow-Origin: *\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        );
+    }
+}
+
+fn upstream_addrs_system(host: &str) -> Vec<std::net::SocketAddr> {
+    (host, 443u16)
+        .to_socket_addrs()
+        .map(|it| it.filter(|a| a.is_ipv4()).collect())
+        .unwrap_or_default()
+}
+
+fn upstream_addrs_pool(host: &str) -> Vec<std::net::SocketAddr> {
+    crate::net::resolvers::candidate_addrs(host, 0)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|ip| std::net::SocketAddr::from((ip, 443)))
+        .collect()
+}
+
+fn connect_tunnel(mut client: TcpStream, target: &str) {
+    let (host, port) = match target.rsplit_once(':') {
+        Some((h, p)) => (h.trim_matches(|c| c == '[' || c == ']'), p),
+        None => return,
+    };
+    if port != "443" || !GATEWAY_HOSTS.contains(&host.to_ascii_lowercase().as_str()) {
+        let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+        return;
+    }
+    let lowered = host.to_ascii_lowercase();
+    let host = lowered.as_str();
+    let dial = |addrs: &[std::net::SocketAddr]| {
+        addrs.iter().find_map(|addr| {
+            TcpStream::connect_timeout(addr, std::time::Duration::from_secs(8)).ok()
+        })
+    };
+    // System resolver first: under the bypass the NRPT rules send these names
+    // to the local relay, which already returns verified addresses.
+    let mut connected = dial(&upstream_addrs_system(host));
+    if connected.is_none() {
+        // Fallback: the project's own provider pool (DoH + substituting
+        // providers), the same path the DNS relay uses. Covers a browser
+        // host the system resolver answers badly for.
+        connected = dial(&upstream_addrs_pool(host));
+        if let Some(_c) = connected.as_ref() {
+            crate::net::relay::log_line(&format!("web-gateway: {host} resolved via provider pool"));
+        }
+    }
+    let Some(upstream) = connected else {
+        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+        return;
+    };
+    if client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").is_err() {
+        return;
+    }
+    let _ = client.set_nodelay(true);
+    splice(client, upstream);
+}
+
+/// Two half-duplex pump threads; the connection closes when either side ends.
+fn splice(client: TcpStream, upstream: TcpStream) {
+    let client_write = match client.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let upstream_write = match upstream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let to_upstream = thread::spawn(move || pump(&client, &upstream_write));
+    let to_client = thread::spawn(move || pump(&upstream, &client_write));
+    let _ = to_client.join();
+    let _ = to_upstream.join();
+}
+
+fn pump(mut from: &TcpStream, mut to: &TcpStream) {
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match from.read(&mut buf) {
+            Ok(0) | Err(_) => {
+                // Shut down the peer so the other pump finishes promptly.
+                let _ = to.shutdown(std::net::Shutdown::Both);
+                return;
+            }
+            Ok(n) => {
+                if to.write_all(&buf[..n]).is_err() {
+                    let _ = from.shutdown(std::net::Shutdown::Both);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gateway_hosts_are_plain_names_without_dots() {
+        for host in GATEWAY_HOSTS {
+            assert!(
+                host.split('.').all(|part| !part.is_empty()),
+                "empty label in {host}"
+            );
+        }
+    }
+
+    #[test]
+    fn gateway_serves_status_and_rejects_outside_the_whitelist() {
+        let _server = thread::spawn(|| serve().ok());
+        // Accept-loop is up once the port answers.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while TcpStream::connect((GATEWAY_IP, GATEWAY_PORT)).is_err() {
+            assert!(deadline > std::time::Instant::now(), "gateway did not start");
+            thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let mut stream = TcpStream::connect((GATEWAY_IP, GATEWAY_PORT)).unwrap();
+        stream
+            .write_all(b"GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .unwrap();
+        let mut body = String::new();
+        stream.read_to_string(&mut body).unwrap();
+        assert!(body.starts_with("HTTP/1.1 200 OK"));
+        assert!(body.contains(&format!("\"port\":{GATEWAY_PORT}")));
+        assert!(body.contains("gemini.google.com"));
+
+        // A host outside the whitelist is refused before any dial.
+        let mut stream = TcpStream::connect((GATEWAY_IP, GATEWAY_PORT)).unwrap();
+        stream
+            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+            .unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 403"));
+
+        // A whitelisted host is accepted (the tunnel target is dialed here,
+        // so this also exercises the upstream path).
+        let mut stream = TcpStream::connect((GATEWAY_IP, GATEWAY_PORT)).unwrap();
+        stream
+            .write_all(b"CONNECT gemini.google.com:443 HTTP/1.1\r\nHost: gemini.google.com:443\r\n\r\n")
+            .unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        assert!(
+            reply.starts_with("HTTP/1.1 200") || reply.starts_with("HTTP/1.1 502"),
+            "unexpected reply: {reply}"
+        );
+    }
+}

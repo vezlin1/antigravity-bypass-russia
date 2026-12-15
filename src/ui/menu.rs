@@ -1515,7 +1515,58 @@ fn ensure_application_closed(
     true
 }
 
+/// Пункт [8]: веб-версии Gemini и AI Studio в браузере через локальный шлюз.
+/// Не требует VPN, прав администратора и не меняет сетевые настройки:
+/// поднимает только шлюз 127.0.0.1:47613 и объясняет, как поставить расширение.
+pub fn handle_browser_web() {
+    const EXTENSION_DIR_NOTE: &str = "packages\\browser-extension";
+    println!();
+    if crate::net::web_gateway::is_running() {
+        match crate::net::web_gateway::stop_detached() {
+            Ok(true) => println!("  {} Веб-маршрут для браузера выключен. Сайты снова идут напрямую.", mark(Tone::Ok)),
+            Ok(false) => println!("  {} Шлюз не был запущен через эту программу; выключите его вручную или он остановится вместе с системой.", mark(Tone::Error)),
+            Err(error) => println!("  {} {error}", mark(Tone::Error)),
+        }
+        pause();
+        return;
+    }
+    println!("  {}", paint(Tone::Ok, "Маршрут для браузера поднимается без VPN, без прав администратора"));
+    println!("  {}", paint(Tone::Ok, "и не меняет сетевые настройки системы. Antigravity работает как раньше."));
+    if let Err(error) = crate::net::web_gateway::start_detached() {
+        println!("  {} {error}", mark(Tone::Error));
+        pause();
+        return;
+    }
+    println!("  {} Локальный шлюз запущен: 127.0.0.1:47613", mark(Tone::Ok));
+    println!();
+    println!("  {}", paint(Tone::Ok, "═══ ОДИН РАЗ: установите расширение в браузер ═══"));
+    println!("  {}", paint(Tone::Accent, "Без расширения ничего не откроется — браузер не знает о шлюзе."));
+    println!();
+    println!("  1. Откройте в браузере страницу расширений:");
+    println!("     {}  Chrome: chrome://extensions", paint(Tone::Ok, "•"));
+    println!("     {}  Edge:   edge://extensions", paint(Tone::Ok, "•"));
+    println!("     {}  Яндекс: browser://extensions", paint(Tone::Ok, "•"));
+    println!("  2. Включите переключатель «{}» (справа вверху)", paint(Tone::Accent, "Режим разработчика"));
+    println!("  3. Нажмите «{}» (слева вверху)", paint(Tone::Accent, "Загрузить распакованное расширение"));
+    println!("  4. Выберите папку расширения. Она лежит рядом с этой программой:");
+    println!("     {}", paint(Tone::Ok, EXTENSION_DIR_NOTE));
+    println!("     (полный путь показан в папке, где запущен этот файл)");
+    println!("  5. Значок «{}» в панели браузера должен стать зелёным:", paint(Tone::Ok, "AB Web"));
+    println!("     «Работает: маршрут через локальный шлюз».");
+    println!("  6. Откройте {} и обновите вкладку", paint(Tone::Ok, "gemini.google.com/app, aistudio.google.com"));
+    println!();
+    println!("  {}", paint(Tone::Accent, "Расширение ставится один раз и дальше работает само:"));
+    println!("  маршрут включается автоматически, когда шлюз запущен, и выключается, когда нет.");
+    println!("  Остальные сайты браузера идут напрямую, как обычно.");
+    println!();
+    println!("  {} Чтобы выключить — выберите пункт [8] ещё раз.", mark(Tone::Accent));
+    println!("  VPN во время работы шлюза включать не нужно.");
+    pause();
+}
+
 pub fn handle_rollback() -> bool {
+    // The standalone browser gateway must not outlive the bypass: kill it first.
+    let _ = crate::net::web_gateway::stop_detached();
     let started = Instant::now();
     let mut attempt = AttemptRecorder::start(Operation::Rollback);
     let explicit_root = crate::system::env::args()
@@ -3074,11 +3125,12 @@ pub fn run_app() {
         style::menu_item("5", "Проверить подключение (Auto-Doctor)", Tone::Accent);
         style::menu_item("6", "Отключить обход", Tone::Error);
         style::menu_item("7", "Сохранить диагностику", Tone::Plain);
+        style::menu_item("8", "Веб для браузера: Gemini и AI Studio", Tone::Accent);
         println!();
         style::menu_item("0", "Выход", Tone::Plain);
         println!();
 
-        match prompt("  Выберите действие [0-7]: ").as_str() {
+        match prompt("  Выберите действие [0-8]: ").as_str() {
             "1" => {
                 handle_unlock_all();
             }
@@ -3097,6 +3149,9 @@ pub fn run_app() {
             }
             "7" => {
                 handle_save_diagnostics(None);
+            }
+            "8" => {
+                handle_browser_web();
             }
             "0" => {
                 clear_screen();

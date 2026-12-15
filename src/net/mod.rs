@@ -21,6 +21,8 @@ pub mod socket;
 #[cfg(any(target_os = "macos", test))]
 pub mod split_dns;
 #[cfg(windows)]
+pub mod web_gateway;
+#[cfg(windows)]
 mod web_rules;
 #[cfg(windows)]
 pub mod windows_connect;
