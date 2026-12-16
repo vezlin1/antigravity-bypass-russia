@@ -1530,7 +1530,7 @@ pub fn handle_browser_web() {
             Err(error) => println!("  {} {error}", mark(Tone::Error)),
         }
         match crate::net::web_gateway::set_autostart(false) {
-            Ok(()) => println!("  {} Автозапуск при входе в Windows снят.", mark(Tone::Ok)),
+            Ok(()) => println!("  {} Автозапуск при входе в систему снят.", mark(Tone::Ok)),
             Err(error) => println!("  {} Автозапуск снять не удалось: {error}", mark(Tone::Error)),
         }
         pause();
@@ -1545,7 +1545,7 @@ pub fn handle_browser_web() {
     }
     println!("  {} Локальный шлюз запущен: 127.0.0.1:47613", mark(Tone::Ok));
     match crate::net::web_gateway::set_autostart(true) {
-        Ok(()) => println!("  {} Автозапуск включён: шлюз поднимется сам при входе в Windows.", mark(Tone::Ok)),
+        Ok(()) => println!("  {} Автозапуск включён: шлюз поднимется сам при входе в систему.", mark(Tone::Ok)),
         Err(error) => println!("  {} Автозапуск не включился: {error}. Шлюз работает до перезагрузки.", mark(Tone::Error)),
     }
     println!();

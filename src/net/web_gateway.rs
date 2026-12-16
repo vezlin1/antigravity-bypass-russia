@@ -133,14 +133,50 @@ fn port_owner_pid() -> Option<u32> {
     None
 }
 
-/// Per-logon autostart of the standalone gateway, written under HKCU: no
-/// admin rights are needed and the entry stays with the user profile.
+/// Per-logon autostart of the standalone gateway, all user-level:
+/// HKCU\...\Run on Windows, a LaunchAgent on macOS, an XDG autostart entry on
+/// Linux — no admin rights anywhere, and the entry stays with the profile.
+#[cfg(windows)]
 const RUN_KEY_PATH: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+#[cfg(windows)]
 const RUN_VALUE_NAME: &str = "AntigravityBypassRussiaWeb";
+
+#[cfg(target_os = "macos")]
+const LAUNCH_AGENT_NAME: &str = "com.antigravity.bypass.russia.web";
+
+#[cfg(all(unix, not(target_os = "macos")))]
+const AUTOSTART_FILE_NAME: &str = "antigravity-bypass-russia-web.desktop";
 
 fn run_value_data() -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     Ok(format!("\"{}\" --web-gateway", exe.display()))
+}
+
+/// Home directory of the current user, without platform crates.
+#[cfg(unix)]
+fn user_home() -> Result<std::path::PathBuf, String> {
+    std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "не удалось определить домашний каталог".into())
+}
+
+#[cfg(target_os = "macos")]
+fn autostart_entry_path() -> Result<std::path::PathBuf, String> {
+    Ok(user_home()?
+        .join("Library")
+        .join("LaunchAgents")
+        .join(format!("{LAUNCH_AGENT_NAME}.plist")))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn autostart_entry_path() -> Result<std::path::PathBuf, String> {
+    // XDG autostart honors $XDG_CONFIG_HOME; default is ~/.config.
+    let base = match std::env::var_os("XDG_CONFIG_HOME") {
+        Some(dir) if !dir.is_empty() => std::path::PathBuf::from(dir),
+        _ => user_home()?.join(".config"),
+    };
+    Ok(base.join("autostart").join(AUTOSTART_FILE_NAME))
 }
 
 pub fn autostart_enabled() -> bool {
@@ -151,18 +187,49 @@ pub fn autostart_enabled() -> bool {
         crate::system::process::no_window(&mut cmd);
         matches!(cmd.output(), Ok(o) if o.status.success())
     }
-    #[cfg(not(windows))]
-    false
+    #[cfg(unix)]
+    {
+        autostart_entry_path().map(|p| p.is_file()).unwrap_or(false)
+    }
+}
+
+/// LaunchAgent body: runs the gateway once at login, no keep-alive.
+#[cfg(target_os = "macos")]
+fn launch_agent_plist() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    Ok(format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+         \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n<dict>\n\
+         \x20 <key>Label</key><string>{LAUNCH_AGENT_NAME}</string>\n\
+         \x20 <key>ProgramArguments</key>\n\
+         \x20 <array>\n<string>{}</string>\n<string>--web-gateway</string>\n</array>\n\
+         \x20 <key>RunAtLoad</key><true/>\n\
+         \x20 <key>KeepAlive</key><false/>\n\
+         </dict>\n</plist>\n",
+        exe.display()
+    ))
+}
+
+/// XDG autostart entry body.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn autostart_desktop_entry() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    Ok(format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=Antigravity Bypass Web Gateway\n\
+         Exec=\"{}\" --web-gateway\n\
+         Terminal=false\n\
+         X-GNOME-Autostart-enabled=true\n",
+        exe.display()
+    ))
 }
 
 /// Enables or disables the per-logon autostart. A stale entry (the exe has
-/// moved) is fixed simply by enabling again: the value is overwritten.
+/// moved) is fixed simply by enabling again: the entry is overwritten.
 pub fn set_autostart(enable: bool) -> Result<(), String> {
-    #[cfg(not(windows))]
-    {
-        let _ = enable;
-        return Err("автозапуск при входе поддерживается только в Windows".into());
-    }
     #[cfg(windows)]
     {
         let mut cmd = std::process::Command::new("reg");
@@ -181,6 +248,45 @@ pub fn set_autostart(enable: bool) -> Result<(), String> {
             )),
             Err(e) => Err(e.to_string()),
         }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let path = autostart_entry_path()?;
+        if !enable {
+            let mut cmd = std::process::Command::new("launchctl");
+            cmd.args(["unload", "-w"]).arg(&path);
+            crate::system::process::no_window(&mut cmd);
+            let _ = cmd.output();
+            std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        crate::system::fs_utils::robust_write_file(&path, launch_agent_plist()?.as_bytes())?;
+        let mut cmd = std::process::Command::new("launchctl");
+        cmd.args(["load", "-w"]).arg(&path);
+        crate::system::process::no_window(&mut cmd);
+        match cmd.output() {
+            Ok(o) if o.status.success() => Ok(()),
+            Ok(o) => Err(format!(
+                "launchctl: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            )),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let path = autostart_entry_path()?;
+        if !enable {
+            std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        crate::system::fs_utils::robust_write_file(&path, autostart_desktop_entry()?.as_bytes())
     }
 }
 
@@ -409,5 +515,28 @@ mod tests {
         // discoverability is asserted.
         #[cfg(windows)]
         assert!(port_owner_pid().is_some(), "port owner not found through netstat");
+    }
+
+    /// The autostart bodies must reference the current exe and the gateway flag;
+    /// the file destinations follow each platform's user-level convention.
+    #[cfg(unix)]
+    #[test]
+    fn autostart_entries_point_at_the_gateway_flag() {
+        let exe = std::env::current_exe().unwrap().display().to_string();
+        #[cfg(target_os = "macos")]
+        {
+            let plist = launch_agent_plist().unwrap();
+            assert!(plist.contains(&exe) && plist.contains("--web-gateway"));
+            assert!(plist.contains("RunAtLoad") && plist.contains(LAUNCH_AGENT_NAME));
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let entry = autostart_desktop_entry().unwrap();
+            assert!(entry.starts_with("[Desktop Entry]"));
+            assert!(entry.contains(&exe) && entry.contains("--web-gateway"));
+            assert!(entry.contains("Terminal=false"));
+            let path = autostart_entry_path().unwrap();
+            assert!(path.ends_with(AUTOSTART_FILE_NAME));
+        }
     }
 }
