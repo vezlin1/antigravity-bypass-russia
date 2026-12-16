@@ -1515,13 +1515,15 @@ fn ensure_application_closed(
     true
 }
 
-/// Пункт [8]: веб-версии Gemini и AI Studio в браузере через локальный шлюз.
-/// Не требует VPN, прав администратора и не меняет сетевые настройки:
-/// поднимает только шлюз 127.0.0.1:47613 и объясняет, как поставить расширение.
+/// Пункт [8]: установка/удаление веб-обхода Gemini и AI Studio в браузере.
+/// Функция целиком опциональна и включается только этим пунктом: локальный
+/// шлюз 127.0.0.1:47613 без VPN, прав администратора и без изменения
+/// сетевых настроек. Повторный выбор удаляет установленное.
 pub fn handle_browser_web() {
     const EXTENSION_DIR_NOTE: &str = "packages\\browser-extension";
     println!();
     if crate::net::web_gateway::is_running() {
+        println!("  {}", paint(Tone::Error, "Удаление веб-обхода в браузере…"));
         match crate::net::web_gateway::stop_detached() {
             Ok(true) => println!("  {} Веб-маршрут для браузера выключен. Сайты снова идут напрямую.", mark(Tone::Ok)),
             Ok(false) => println!("  {} Не удалось остановить шлюз; закройте процесс вручную.", mark(Tone::Error)),
@@ -1534,7 +1536,7 @@ pub fn handle_browser_web() {
         pause();
         return;
     }
-    println!("  {}", paint(Tone::Ok, "Маршрут для браузера поднимается без VPN, без прав администратора"));
+    println!("  {}", paint(Tone::Ok, "Установка веб-обхода в браузере: без VPN, без прав администратора,"));
     println!("  {}", paint(Tone::Ok, "и не меняет сетевые настройки системы. Antigravity работает как раньше."));
     if let Err(error) = crate::net::web_gateway::start_detached() {
         println!("  {} {error}", mark(Tone::Error));
@@ -1567,7 +1569,7 @@ pub fn handle_browser_web() {
     println!("  маршрут включается автоматически, когда шлюз запущен, и выключается, когда нет.");
     println!("  Остальные сайты браузера идут напрямую, как обычно.");
     println!();
-    println!("  {} Чтобы выключить — выберите пункт [8] ещё раз.", mark(Tone::Accent));
+    println!("  {} Чтобы удалить — выберите пункт [8] ещё раз.", mark(Tone::Accent));
     println!("  VPN во время работы шлюза включать не нужно.");
     pause();
 }
@@ -3133,7 +3135,7 @@ pub fn run_app() {
         style::menu_item("5", "Проверить подключение (Auto-Doctor)", Tone::Accent);
         style::menu_item("6", "Отключить обход", Tone::Error);
         style::menu_item("7", "Сохранить диагностику", Tone::Plain);
-        style::menu_item("8", "Веб для браузера: Gemini и AI Studio", Tone::Accent);
+        style::menu_item("8", "Установить/удалить веб-обход в браузере (Gemini, AI Studio)", Tone::Accent);
         println!();
         style::menu_item("0", "Выход", Tone::Plain);
         println!();

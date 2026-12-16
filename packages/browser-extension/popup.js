@@ -14,7 +14,7 @@
     st.textContent = "Работает: маршрут через локальный шлюз.";
   } else {
     dot.className = "dot down";
-    st.textContent = "Шлюз недоступен. Включите обход (пункт 8) или пункт [1].";
+    st.textContent = "Шлюз недоступен. Запустите установку веб-обхода (пункт 8).";
   }
   btn.textContent = userEnabled ? "Выключить" : "Включить";
   btn.onclick = async () => {

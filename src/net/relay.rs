@@ -935,8 +935,6 @@ pub fn run() -> Result<(), String> {
     if crate::system::service::maintenance_active() {
         return Ok(());
     }
-    #[cfg(windows)]
-    crate::net::web_gateway::start();
     let policy = load_route_policy()?;
     start_network_refresh(policy);
     let listen_ip = listen_ipv4();

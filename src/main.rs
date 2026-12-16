@@ -67,7 +67,6 @@ fn main() {
         }
         return;
     }
-    #[cfg(windows)]
     if command == "--web-gateway" {
         // Standalone: only the loopback CONNECT gateway, no DNS service,
         // no admin rights, nothing written to the system.
