@@ -10,6 +10,8 @@
   document.getElementById("note").textContent = fallback
     ? `Маршрут идёт только на Gemini и AI Studio; остальные сайты — через ваш прокси ${fallback.slice(fallback.indexOf("://") + 3)}.`
     : "Маршрут идёт только на Gemini и AI Studio, остальные сайты — напрямую.";
+  document.getElementById("ver").textContent =
+    `v${chrome.runtime.getManifest().version} · fallback: ${fallback || "нет"}`;
   if (!userEnabled) {
     dot.className = "dot off";
     st.textContent = "Выключено.";
