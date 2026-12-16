@@ -643,6 +643,14 @@ mod tests {
         }
     }
 
+    /// One reply line block; read_to_string would hang on an open tunnel or
+    /// hit a reset when the gateway closes a failed CONNECT.
+    fn read_reply(stream: &mut TcpStream) -> String {
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).unwrap_or(0);
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    }
+
     #[test]
     fn gateway_serves_status_and_rejects_outside_the_whitelist() {
         let _server = thread::spawn(|| serve().ok());
@@ -656,8 +664,7 @@ mod tests {
         stream
             .write_all(b"GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
             .unwrap();
-        let mut body = String::new();
-        stream.read_to_string(&mut body).unwrap();
+        let body = read_reply(&mut stream);
         assert!(body.starts_with("HTTP/1.1 200 OK"));
         assert!(body.contains(&format!("\"port\":{GATEWAY_PORT}")));
         assert!(body.contains("gemini.google.com"));
@@ -667,8 +674,7 @@ mod tests {
         stream
             .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
             .unwrap();
-        let mut reply = String::new();
-        stream.read_to_string(&mut reply).unwrap();
+        let reply = read_reply(&mut stream);
         assert!(reply.starts_with("HTTP/1.1 403"));
 
         // A whitelisted host is accepted (the tunnel target is dialed here,
@@ -677,8 +683,7 @@ mod tests {
         stream
             .write_all(b"CONNECT gemini.google.com:443 HTTP/1.1\r\nHost: gemini.google.com:443\r\n\r\n")
             .unwrap();
-        let mut reply = String::new();
-        stream.read_to_string(&mut reply).unwrap();
+        let reply = read_reply(&mut stream);
         assert!(
             reply.starts_with("HTTP/1.1 200") || reply.starts_with("HTTP/1.1 502"),
             "unexpected reply: {reply}"
