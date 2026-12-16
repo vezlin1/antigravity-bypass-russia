@@ -1520,7 +1520,7 @@ fn ensure_application_closed(
 /// шлюз 127.0.0.1:47613 без VPN, прав администратора и без изменения
 /// сетевых настроек. Повторный выбор удаляет установленное.
 pub fn handle_browser_web() {
-    const EXTENSION_DIR_NOTE: &str = "packages\\browser-extension";
+    const EXTENSION_DIR_NOTE: &str = "browser-extension";
     println!();
     if crate::net::web_gateway::is_running() {
         println!("  {}", paint(Tone::Error, "Удаление веб-обхода в браузере…"));
@@ -1584,9 +1584,8 @@ pub fn handle_browser_web() {
     println!("     {}  Яндекс: browser://extensions", paint(Tone::Ok, "•"));
     println!("  2. Включите переключатель «{}» (справа вверху)", paint(Tone::Accent, "Режим разработчика"));
     println!("  3. Нажмите «{}» (слева вверху)", paint(Tone::Accent, "Загрузить распакованное расширение"));
-    println!("  4. Выберите папку расширения. Она лежит рядом с этой программой:");
-    println!("     {}", paint(Tone::Ok, EXTENSION_DIR_NOTE));
-    println!("     (полный путь показан в папке, где запущен этот файл)");
+    println!("  4. Выберите папку расширения. Распакуйте архив {} из релиза и укажите папку {} внутри:",
+        paint(Tone::Ok, "browser-extension.zip"), paint(Tone::Ok, EXTENSION_DIR_NOTE));
     println!("  5. Значок «{}» в панели браузера должен стать зелёным:", paint(Tone::Ok, "AB Web"));
     println!("     «Работает: маршрут через локальный шлюз».");
     println!("  6. Откройте {} и обновите вкладку", paint(Tone::Ok, "gemini.google.com/app, aistudio.google.com"));

@@ -12,7 +12,7 @@ async function fetchStatus() {
     const res = await fetch(STATUS_URL, { cache: "no-store" });
     if (!res.ok) throw new Error(res.status);
     const data = await res.json();
-    return { active: data.port === GATEWAY_PORT, hosts: data.hosts || [] };
+    return { active: data.port === GATEWAY_PORT, hosts: data.hosts || [], fallback: data.fallback || null };
   } catch {
     return { active: false, hosts: [] };
   }
@@ -31,6 +31,7 @@ function pacScript(hosts, fallback) {
   return (
     "function FindProxyForURL(url,host){\n" +
     "host=host.toLowerCase().replace(/\\.$/,'');\n" +
+    "if(host==='127.0.0.1'||host==='localhost'||host==='[::1]')return 'DIRECT';\n" +
     "return " + JSON.stringify(hosts) + ".indexOf(host)!==-1?'PROXY 127.0.0.1:" +
     GATEWAY_PORT + "':'" + other + "';\n}"
   );

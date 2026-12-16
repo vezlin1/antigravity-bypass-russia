@@ -6,10 +6,10 @@
 //! whitelisted hosts only, and the tunnel carries raw bytes — the browser's
 //! TLS stays end to end with Google, no certificate is ever installed here.
 //!
-//! The gateway lives inside the installed DNS service (`ag_dns.exe`), so it
-//! starts and stops together with the bypass. Name resolution uses the system
-//! resolver, which the NRPT rules send to the local relay, so both layers use
-//! the same verified addresses.
+//! The gateway is a strictly opt-in feature started by menu item [8] as a
+//! standalone `--web-gateway` process; it never runs as part of the DNS
+//! service. Name resolution uses the system resolver, which the NRPT rules
+//! send to the local relay, so both layers use the same verified addresses.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
