@@ -301,7 +301,9 @@ fn pid_file() -> std::path::PathBuf {
 
 /// Proxy the PAC script sends non-whitelisted sites to. Without it they would
 /// go DIRECT and drop out of the user's own proxy (v2rayN and friends), which
-/// is the usual complaint of a broken browser. Re-detected at most every 30 s.
+/// is the usual complaint of a broken browser. A proxy the tool could not
+/// detect automatically is set from the prompt in menu item [8] and saved to
+/// `web_gateway.conf`. Re-checked at most every 30 s.
 fn system_proxy_fallback() -> Option<String> {
     static CACHE: std::sync::Mutex<Option<(std::time::Instant, Option<String>)>> =
         std::sync::Mutex::new(None);
@@ -311,9 +313,69 @@ fn system_proxy_fallback() -> Option<String> {
             return value.clone();
         }
     }
-    let value = detect_system_proxy();
+    let value = configured_fallback().or_else(detect_system_proxy);
     *cache = Some((std::time::Instant::now(), value.clone()));
     value
+}
+
+/// The proxy the user set in menu item [8]: one line, `host:port`,
+/// optionally prefixed `socks://` or `http://`.
+fn configured_fallback() -> Option<String> {
+    let path = fallback_conf_path();
+    let text = std::fs::read_to_string(&path).ok()?;
+    let raw = text.lines().next()?.trim().to_string();
+    if raw.is_empty() {
+        return None;
+    }
+    let (rest, socks) = match raw.split_once("://") {
+        Some((scheme, rest)) => match scheme {
+            "socks" => (rest, true),
+            "http" | "https" => (rest, false),
+            _ => return None,
+        },
+        None => (raw.as_str(), false),
+    };
+    normalize_proxy(rest, socks)
+}
+
+fn fallback_conf_path() -> std::path::PathBuf {
+    if let Some(parent) = pid_file().parent() {
+        return parent.join("web_gateway.conf");
+    }
+    std::env::temp_dir().join("web_gateway.conf")
+}
+
+/// Saves the user's proxy for the PAC fallback; `None` clears the entry.
+pub fn save_fallback(proxy: Option<&str>) -> Result<(), String> {
+    let path = fallback_conf_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match proxy.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(value) => {
+            let (rest, socks) = match value.split_once("://") {
+                Some((scheme, rest)) => match scheme {
+                    "socks" => (rest, true),
+                    "http" | "https" => (rest, false),
+                    _ => return Err("схема прокси: socks:// или http://".into()),
+                },
+                None => (value, true), // a bare host:port entered in the menu is v2rayN-style SOCKS
+            };
+            let normalized = normalize_proxy(rest, socks)
+                .ok_or_else(|| "ожидается host:port, например 127.0.0.1:10808".to_string())?;
+            crate::system::fs_utils::robust_write_file(&path, normalized.as_bytes())
+        }
+        None => match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        },
+    }
+}
+
+/// The current PAC fallback for the menu: configured, detected, or none.
+pub fn fallback_status() -> Option<String> {
+    system_proxy_fallback()
 }
 
 /// A PAC proxy token for the detected system proxy, e.g.

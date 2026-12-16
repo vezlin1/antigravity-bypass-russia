@@ -1524,6 +1524,7 @@ pub fn handle_browser_web() {
     println!();
     if crate::net::web_gateway::is_running() {
         println!("  {}", paint(Tone::Error, "Удаление веб-обхода в браузере…"));
+        let _ = crate::net::web_gateway::save_fallback(None);
         match crate::net::web_gateway::stop_detached() {
             Ok(true) => println!("  {} Веб-маршрут для браузера выключен. Сайты снова идут напрямую.", mark(Tone::Ok)),
             Ok(false) => println!("  {} Не удалось остановить шлюз; закройте процесс вручную.", mark(Tone::Error)),
@@ -1547,6 +1548,31 @@ pub fn handle_browser_web() {
     match crate::net::web_gateway::set_autostart(true) {
         Ok(()) => println!("  {} Автозапуск включён: шлюз поднимется сам при входе в систему.", mark(Tone::Ok)),
         Err(error) => println!("  {} Автозапуск не включился: {error}. Шлюз работает до перезагрузки.", mark(Tone::Error)),
+    }
+    // A user proxy (v2rayN and friends) is usually a bare local SOCKS that the
+    // system proxy settings do not mention; without it in the PAC the sites
+    // that need it would break, which the user reports as «не работают».
+    if crate::net::web_gateway::fallback_status().is_none() {
+        println!();
+        println!("  Ваш собственный прокси не найден в системных настройках.");
+        println!("  {} — все остальные сайты пойдут напрямую, мимо него.", paint(Tone::Error, "Без него"));
+        println!("  Введите адрес вашего прокси, чтобы они работали (Enter — пропустить):");
+        print!("    [127.0.0.1:10808] > ");
+        use std::io::Write as _;
+        let _ = std::io::stdout().flush();
+        let mut answer = String::new();
+        let _ = std::io::stdin().read_line(&mut answer);
+        let answer = answer.trim();
+        let saved = if answer.is_empty() {
+            crate::net::web_gateway::save_fallback(None)
+        } else {
+            crate::net::web_gateway::save_fallback(Some(answer))
+        };
+        match saved {
+            Ok(()) if !answer.is_empty() => println!("  {} Остальные сайты пойдут через {}.", mark(Tone::Ok), paint(Tone::Ok, answer)),
+            Ok(()) => println!("  {} Остальные сайты пойдут напрямую. Расширение можно выключить кнопкой в popup.", mark(Tone::Ok)),
+            Err(error) => println!("  {} {error} — продолжаем без fallback.", mark(Tone::Error)),
+        }
     }
     println!();
     println!("  {}", paint(Tone::Ok, "═══ ОДИН РАЗ: установите расширение в браузер ═══"));
