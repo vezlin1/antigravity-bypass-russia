@@ -18,13 +18,21 @@ async function fetchStatus() {
   }
 }
 
-function pacScript(hosts) {
+function pacScript(hosts, fallback) {
   // Chromium requires a plain function; the host list is validated upstream.
+  // Non-whitelisted sites keep the user's own proxy instead of going DIRECT,
+  // so a system proxy like v2rayN keeps working alongside the extension.
+  let other = "DIRECT";
+  if (typeof fallback === "string" && /^socks:\/\/[a-z0-9.\-]+:\d+$/.test(fallback)) {
+    other = "SOCKS5 " + fallback.slice("socks://".length);
+  } else if (typeof fallback === "string" && /^https?:\/\/[a-z0-9.\-]+:\d+$/.test(fallback)) {
+    other = "PROXY " + fallback.slice(fallback.indexOf("://") + 3);
+  }
   return (
     "function FindProxyForURL(url,host){\n" +
     "host=host.toLowerCase().replace(/\\.$/,'');\n" +
     "return " + JSON.stringify(hosts) + ".indexOf(host)!==-1?'PROXY 127.0.0.1:" +
-    GATEWAY_PORT + "':'DIRECT';\n}"
+    GATEWAY_PORT + "':'" + other + "';\n}"
   );
 }
 
@@ -33,16 +41,23 @@ async function apply() {
   const status = await fetchStatus();
   if (!userEnabled || !status.active || !status.hosts.length) {
     await chrome.proxy.settings.clear({ scope: "regular_only" }).catch(() => {});
-    await chrome.storage.local.set({ active: false });
+    await chrome.storage.local.set({ active: false, fallback: null });
     return;
   }
   const bad = status.hosts.some((h) => !/^[a-z0-9.-]+$/.test(h));
   if (bad) return;
   await chrome.proxy.settings.set({
     scope: "regular_only",
-    value: { mode: "pac_script", pacScript: { data: pacScript(status.hosts), mandatory: true } },
+    value: {
+      mode: "pac_script",
+      pacScript: { data: pacScript(status.hosts, status.fallback), mandatory: true },
+    },
   });
-  await chrome.storage.local.set({ active: true, hosts: status.hosts });
+  await chrome.storage.local.set({
+    active: true,
+    hosts: status.hosts,
+    fallback: status.fallback || null,
+  });
 }
 
 chrome.runtime.onInstalled.addListener(apply);

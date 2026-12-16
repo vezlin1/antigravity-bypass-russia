@@ -299,6 +299,114 @@ fn pid_file() -> std::path::PathBuf {
     base.join("AntigravityBypassRussia").join("web_gateway.pid")
 }
 
+/// Proxy the PAC script sends non-whitelisted sites to. Without it they would
+/// go DIRECT and drop out of the user's own proxy (v2rayN and friends), which
+/// is the usual complaint of a broken browser. Re-detected at most every 30 s.
+fn system_proxy_fallback() -> Option<String> {
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, Option<String>)>> =
+        std::sync::Mutex::new(None);
+    let mut cache = CACHE.lock().ok()?;
+    if let Some((at, value)) = cache.as_ref() {
+        if at.elapsed() < std::time::Duration::from_secs(30) {
+            return value.clone();
+        }
+    }
+    let value = detect_system_proxy();
+    *cache = Some((std::time::Instant::now(), value.clone()));
+    value
+}
+
+/// A PAC proxy token for the detected system proxy, e.g.
+/// `PROXY 127.0.0.1:10808` or `SOCKS5 127.0.0.1:10808`.
+fn detect_system_proxy() -> Option<String> {
+    #[cfg(windows)]
+    {
+        wininet_proxy().or_else(process_env_proxy)
+    }
+    #[cfg(not(windows))]
+    {
+        process_env_proxy()
+    }
+}
+
+/// `host:port` (or `socks:host:port` for a SOCKS entry) for the PAC script.
+fn normalize_proxy(host_port: &str, socks: bool) -> Option<String> {
+    let value = host_port.trim().trim_end_matches('/');
+    if value.is_empty()
+        || !value.contains(':')
+        || value.split(':').any(|part| part.is_empty())
+    {
+        return None;
+    }
+    Some(if socks {
+        format!("socks://{value}")
+    } else {
+        format!("http://{value}")
+    })
+}
+
+#[cfg(windows)]
+fn wininet_proxy() -> Option<String> {
+    let mut cmd = std::process::Command::new("reg");
+    cmd.args([
+        "query",
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        "/v",
+        "ProxyServer",
+    ]);
+    crate::system::process::no_window(&mut cmd);
+    let output = cmd.output().ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    // Raw value may be `host:port`, or a per-scheme map
+    // `http=...;https=...;socks=...`. SOCKS wins: that is what local clients
+    // like v2rayN register.
+    let mut plain = None;
+    for line in text.lines() {
+        let Some(value) = line.split_whitespace().last() else {
+            continue;
+        };
+        if let Some(rest) = value.trim().strip_prefix("socks=") {
+            if let Some(v) = normalize_proxy(rest, true) {
+                return Some(v);
+            }
+        } else if value.contains('=') {
+            for entry in value.split(';') {
+                if let Some(rest) = entry.trim().strip_prefix("https=") {
+                    if let Some(v) = normalize_proxy(rest, false) {
+                        return Some(v);
+                    }
+                }
+            }
+        } else if let Some(v) = normalize_proxy(value.trim(), false) {
+            plain = Some(v);
+        }
+    }
+    plain
+}
+
+fn process_env_proxy() -> Option<String> {
+    for name in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+        let Ok(value) = std::env::var(name) else {
+            continue;
+        };
+        let mut rest = value.trim();
+        let socks = if let Some(v) = rest.strip_prefix("socks5://") {
+            rest = v;
+            true
+        } else if let Some(v) = rest.strip_prefix("socks://") {
+            rest = v;
+            true
+        } else {
+            rest = rest.strip_prefix("http://").or(rest.strip_prefix("https://")).unwrap_or(rest);
+            false
+        };
+        if let Some(v) = normalize_proxy(rest, socks) {
+            return Some(v);
+        }
+    }
+    None
+}
+
 pub fn serve() -> Result<(), String> {
     let listener =
         TcpListener::bind((GATEWAY_IP, GATEWAY_PORT)).map_err(|e| e.to_string())?;
@@ -352,7 +460,12 @@ fn handle(stream: TcpStream) {
             .map(|h| format!("\"{h}\""))
             .collect::<Vec<_>>()
             .join(",");
-        let body = format!("{{\"port\":{GATEWAY_PORT},\"hosts\":[{hosts}]}}");
+        let fallback = system_proxy_fallback()
+            .map(|v| format!("\"{v}\""))
+            .unwrap_or_else(|| "null".into());
+        let body = format!(
+            "{{\"port\":{GATEWAY_PORT},\"hosts\":[{hosts}],\"fallback\":{fallback}}}"
+        );
         let _ = reader.into_inner().write_all(
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
@@ -517,8 +630,23 @@ mod tests {
         assert!(port_owner_pid().is_some(), "port owner not found through netstat");
     }
 
-    /// The autostart bodies must reference the current exe and the gateway flag;
-    /// the file destinations follow each platform's user-level convention.
+    #[cfg(windows)]
+    #[test]
+    fn normalize_proxy_validates_host_and_port() {
+        assert_eq!(
+            normalize_proxy("127.0.0.1:10808", true),
+            Some("socks://127.0.0.1:10808".into())
+        );
+        assert_eq!(
+            normalize_proxy("127.0.0.1:10808", false),
+            Some("http://127.0.0.1:10808".into())
+        );
+        assert_eq!(normalize_proxy("127.0.0.1:", false), None);
+        assert_eq!(normalize_proxy(":10808", false), None);
+        assert_eq!(normalize_proxy("", false), None);
+        assert_eq!(normalize_proxy("proxy.local", false), None);
+    }
+
     #[cfg(unix)]
     #[test]
     fn autostart_entries_point_at_the_gateway_flag() {

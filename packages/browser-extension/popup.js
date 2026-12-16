@@ -5,7 +5,11 @@
   const dot = document.getElementById("dot");
   const st = document.getElementById("st");
   const btn = document.getElementById("toggle");
-  const { active = false, userEnabled = true } = await chrome.storage.local.get(["active", "userEnabled"]);
+  const { active = false, userEnabled = true, fallback = null } =
+    await chrome.storage.local.get(["active", "userEnabled", "fallback"]);
+  document.getElementById("note").textContent = fallback
+    ? `Маршрут идёт только на Gemini и AI Studio; остальные сайты — через ваш прокси ${fallback.slice(fallback.indexOf("://") + 3)}.`
+    : "Маршрут идёт только на Gemini и AI Studio, остальные сайты — напрямую.";
   if (!userEnabled) {
     dot.className = "dot off";
     st.textContent = "Выключено.";
