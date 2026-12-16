@@ -126,11 +126,19 @@ fn port_owner_pid() -> Option<u32> {
         .next()
 }
 
-/// The netstat-based fallback is a Windows diagnostic; other platforms stop
-/// the gateway by pid file or with the system tools.
+/// The PID listening on the gateway port, found through lsof. Used only when
+/// no pid file exists (a gateway started by autostart, not by the menu).
+/// lsof ships on macOS and is installed by the Linux release checks.
 #[cfg(not(windows))]
 fn port_owner_pid() -> Option<u32> {
-    None
+    let mut cmd = std::process::Command::new("lsof");
+    cmd.arg(format!("-tiTCP:{GATEWAY_PORT}"));
+    crate::system::process::no_window(&mut cmd);
+    let output = cmd.output().ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.lines()
+        .next()
+        .and_then(|pid| pid.trim().parse::<u32>().ok())
 }
 
 /// Per-logon autostart of the standalone gateway, all user-level:
@@ -147,6 +155,8 @@ const LAUNCH_AGENT_NAME: &str = "com.antigravity.bypass.russia.web";
 #[cfg(all(unix, not(target_os = "macos")))]
 const AUTOSTART_FILE_NAME: &str = "antigravity-bypass-russia-web.desktop";
 
+/// Value of the HKCU Run entry: this exe with `--web-gateway`.
+#[cfg(windows)]
 fn run_value_data() -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     Ok(format!("\"{}\" --web-gateway", exe.display()))
@@ -177,20 +187,6 @@ fn autostart_entry_path() -> Result<std::path::PathBuf, String> {
         _ => user_home()?.join(".config"),
     };
     Ok(base.join("autostart").join(AUTOSTART_FILE_NAME))
-}
-
-pub fn autostart_enabled() -> bool {
-    #[cfg(windows)]
-    {
-        let mut cmd = std::process::Command::new("reg");
-        cmd.args(["query", RUN_KEY_PATH, "/v", RUN_VALUE_NAME]);
-        crate::system::process::no_window(&mut cmd);
-        matches!(cmd.output(), Ok(o) if o.status.success())
-    }
-    #[cfg(unix)]
-    {
-        autostart_entry_path().map(|p| p.is_file()).unwrap_or(false)
-    }
 }
 
 /// LaunchAgent body: runs the gateway once at login, no keep-alive.
