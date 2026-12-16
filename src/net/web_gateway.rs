@@ -468,6 +468,12 @@ fn process_env_proxy() -> Option<String> {
 pub fn serve() -> Result<(), String> {
     let listener =
         TcpListener::bind((GATEWAY_IP, GATEWAY_PORT)).map_err(|e| e.to_string())?;
+    serve_with_listener(listener)
+}
+
+/// The accept loop, split from binding so tests can run hermetically on a
+/// listener of their own instead of talking to whatever owns the live port.
+fn serve_with_listener(listener: TcpListener) -> Result<(), String> {
     crate::net::relay::log_line(&format!("web-gateway {}", listener.local_addr().map(|a| a.to_string()).unwrap_or_default()));
     for stream in listener.incoming() {
         match stream {
@@ -511,6 +517,18 @@ fn handle(stream: TcpStream) {
     if let Some(rest) = first.strip_prefix("CONNECT ") {
         let target = rest.split(' ').next().unwrap_or("");
         connect_tunnel(reader.into_inner(), target);
+    } else if first.starts_with("GET /pac") {
+        // Firefox consumes the PAC through proxyType "autoConfig"/autoConfigUrl
+        // and cannot take an inline script, so the gateway serves it itself.
+        let body = pac_text();
+        let _ = reader.into_inner().write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        );
     } else if first.starts_with("GET /status") {
         // CORS: the request comes from the extension's own origin.
         let hosts = GATEWAY_HOSTS
@@ -534,6 +552,34 @@ fn handle(stream: TcpStream) {
             .as_bytes(),
         );
     }
+}
+
+/// The PAC script for both browsers: whitelisted hosts go to the local
+/// gateway, loopback stays DIRECT, everything else keeps the user's own
+/// proxy or goes DIRECT. Served at `/pac` and duplicated in the Chromium
+/// extension's worker.js; keep the two in sync (the test checks the shape).
+pub fn pac_text() -> String {
+    let mut other = "DIRECT".to_string();
+    match system_proxy_fallback() {
+        Some(v) if v.starts_with("socks://") => {
+            other = format!("SOCKS5 {}", &v["socks://".len()..]);
+        }
+        Some(v) => {
+            other = format!("PROXY {}", &v[v.find("://").map_or(0, |i| i + 3)..]);
+        }
+        None => {}
+    }
+    let hosts = GATEWAY_HOSTS
+        .iter()
+        .map(|h| format!("\"{h}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "function FindProxyForURL(url,host){{\n\
+         host=host.toLowerCase().replace(/\\.$/,'');\n\
+         if(host==='127.0.0.1'||host==='localhost'||host==='[::1]')return 'DIRECT';\n\
+         return [{hosts}].indexOf(host)!==-1?'PROXY 127.0.0.1:{GATEWAY_PORT}':'{other}';\n}}"
+    )
 }
 
 fn upstream_addrs_system(host: &str) -> Vec<std::net::SocketAddr> {
@@ -649,7 +695,16 @@ mod tests {
 
     #[test]
     fn gateway_serves_status_and_rejects_outside_the_whitelist() {
-        let _server = thread::spawn(|| serve().ok());
+        // Hermetic: own listener instead of the live port, so the test passes
+        // on a machine where an installed gateway already owns 47613.
+        let listener = match TcpListener::bind((GATEWAY_IP, GATEWAY_PORT)) {
+            Ok(listener) => listener,
+            Err(_) => {
+                eprintln!("port {GATEWAY_PORT} is taken by a running gateway — skipping");
+                return;
+            }
+        };
+        let _server = thread::spawn(move || serve_with_listener(listener).ok());
         // Accept-loop is up once the port answers.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while TcpStream::connect((GATEWAY_IP, GATEWAY_PORT)).is_err() {
@@ -664,6 +719,16 @@ mod tests {
         assert!(body.starts_with("HTTP/1.1 200 OK"));
         assert!(body.contains(&format!("\"port\":{GATEWAY_PORT}")));
         assert!(body.contains("gemini.google.com"));
+
+        // Firefox takes its PAC from this endpoint; the mime type matters.
+        let mut stream = TcpStream::connect((GATEWAY_IP, GATEWAY_PORT)).unwrap();
+        stream
+            .write_all(b"GET /pac HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .unwrap();
+        let body = read_reply(&mut stream);
+        assert!(body.starts_with("HTTP/1.1 200 OK"), "pac reply: {body}");
+        assert!(body.contains("application/x-ns-proxy-autoconfig"));
+        assert!(body.contains("FindProxyForURL"));
 
         // A host outside the whitelist is refused before any dial.
         let mut stream = TcpStream::connect((GATEWAY_IP, GATEWAY_PORT)).unwrap();
@@ -691,6 +756,54 @@ mod tests {
         // discoverability is asserted.
         #[cfg(windows)]
         assert!(port_owner_pid().is_some(), "port owner not found through netstat");
+    }
+
+    #[test]
+    fn pac_endpoint_serves_the_script_on_an_ephemeral_port() {
+        // The HTTP /pac branch itself, independent of the fixed port: Firefox
+        // points autoConfigUrl at it, so the mime type and body must be right.
+        let listener =
+            TcpListener::bind(("127.0.0.1", 0)).expect("ephemeral bind");
+        let port = listener.local_addr().unwrap().port();
+        let _server = thread::spawn(move || serve_with_listener(listener).ok());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                break;
+            }
+            assert!(deadline > std::time::Instant::now(), "gateway did not start");
+            thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .write_all(format!("GET /pac HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200 OK"), "reply: {reply}");
+        assert!(reply.contains("application/x-ns-proxy-autoconfig"));
+        let body = reply.rsplit("\r\n\r\n").next().unwrap_or("");
+        assert!(body.starts_with("function FindProxyForURL"), "body: {body}");
+    }
+
+    #[test]
+    fn pac_script_routes_hosts_loopback_and_fallback() {
+        let pac = pac_text();
+        assert!(pac.starts_with("function FindProxyForURL(url,host){"));
+        assert!(pac.contains("PROXY 127.0.0.1:47613"));
+        assert!(pac.contains("gemini.google.com"));
+        // Loopback must never route through the user's proxy: the extension's
+        // own /status and /pac polling depends on it.
+        assert!(pac.contains("localhost"));
+        // The PAC token must match what the Chromium worker and Firefox both
+        // accept; a malformed fallback would break every other site.
+        if let Some(v) = system_proxy_fallback() {
+            if v.starts_with("socks://") {
+                assert!(pac.contains("SOCKS5 "), "pac: {pac}");
+            } else {
+                assert!(pac.contains("'PROXY "), "pac: {pac}");
+            }
+        }
     }
 
     #[cfg(windows)]

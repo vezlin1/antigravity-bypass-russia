@@ -1590,6 +1590,12 @@ pub fn handle_browser_web() {
     println!("     «Работает: маршрут через локальный шлюз».");
     println!("  6. Откройте {} и обновите вкладку", paint(Tone::Ok, "gemini.google.com/app, aistudio.google.com"));
     println!();
+    println!("  {} Firefox — о сетях на Chromium-движке, там API другие: отдельная папка",
+        paint(Tone::Ok, "•"));
+    println!("     {} внутри того же архива. Ставится на время сессии:", paint(Tone::Ok, "browser-extension-firefox"));
+    println!("     {} → «{}» → manifest.json из этой папки. Действует до перезапуска Firefox.",
+        paint(Tone::Ok, "about:debugging#/runtime/this-firefox"), paint(Tone::Accent, "Загрузить временное дополнение…"));
+    println!();
     println!("  {}", paint(Tone::Accent, "Расширение ставится один раз и дальше работает само:"));
     println!("  маршрут включается автоматически, когда шлюз запущен, и выключается, когда нет.");
     println!("  Остальные сайты браузера идут через ваш системный прокси, если он настроен, иначе напрямую.");

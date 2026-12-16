@@ -5,6 +5,7 @@
 
 const GATEWAY_PORT = 47613;
 const STATUS_URL = `http://127.0.0.1:${GATEWAY_PORT}/status`;
+const PAC_URL = `http://127.0.0.1:${GATEWAY_PORT}/pac`;
 const REFRESH_ALARM = "abweb-refresh";
 
 async function fetchStatus() {
@@ -14,27 +15,21 @@ async function fetchStatus() {
     const data = await res.json();
     return { active: data.port === GATEWAY_PORT, hosts: data.hosts || [], fallback: data.fallback || null };
   } catch {
-    return { active: false, hosts: [] };
+    return { active: false, hosts: [], fallback: null };
   }
 }
 
-function pacScript(hosts, fallback) {
-  // Chromium requires a plain function; the host list is validated upstream.
-  // Non-whitelisted sites keep the user's own proxy instead of going DIRECT,
-  // so a system proxy like v2rayN keeps working alongside the extension.
-  let other = "DIRECT";
-  if (typeof fallback === "string" && /^socks:\/\/[a-z0-9.\-]+:\d+$/.test(fallback)) {
-    other = "SOCKS5 " + fallback.slice("socks://".length);
-  } else if (typeof fallback === "string" && /^https?:\/\/[a-z0-9.\-]+:\d+$/.test(fallback)) {
-    other = "PROXY " + fallback.slice(fallback.indexOf("://") + 3);
+async function fetchPac() {
+  const res = await fetch(PAC_URL, { cache: "no-store" });
+  if (!res.ok) throw new Error(res.status);
+  const text = await res.text();
+  // The gateway generates the script; a wrong mime type would betray a proxy
+  // or service answering on the port by mistake.
+  if (!/^application\/x-ns-proxy-autoconfig/i.test(res.headers.get("content-type") || "")) {
+    throw new Error("pac content-type");
   }
-  return (
-    "function FindProxyForURL(url,host){\n" +
-    "host=host.toLowerCase().replace(/\\.$/,'');\n" +
-    "if(host==='127.0.0.1'||host==='localhost'||host==='[::1]')return 'DIRECT';\n" +
-    "return " + JSON.stringify(hosts) + ".indexOf(host)!==-1?'PROXY 127.0.0.1:" +
-    GATEWAY_PORT + "':'" + other + "';\n}"
-  );
+  if (!text.startsWith("function FindProxyForURL")) throw new Error("pac body");
+  return text;
 }
 
 async function apply() {
@@ -47,11 +42,19 @@ async function apply() {
   }
   const bad = status.hosts.some((h) => !/^[a-z0-9.-]+$/.test(h));
   if (bad) return;
+  let pac;
+  try {
+    pac = await fetchPac();
+  } catch {
+    await chrome.proxy.settings.clear({ scope: "regular_only" }).catch(() => {});
+    await chrome.storage.local.set({ active: false, fallback: null });
+    return;
+  }
   await chrome.proxy.settings.set({
     scope: "regular_only",
     value: {
       mode: "pac_script",
-      pacScript: { data: pacScript(status.hosts, status.fallback), mandatory: true },
+      pacScript: { data: pac, mandatory: true },
     },
   });
   await chrome.storage.local.set({
