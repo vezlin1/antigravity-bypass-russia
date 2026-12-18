@@ -1128,8 +1128,7 @@ fn uses_app_plan_profile(target: &FoundTarget) -> bool {
     if crate::core::asar::has_ide_entry(&asar) != Some(false) {
         return false;
     }
-    let Some(version) = crate::core::asar::read_asar_package_version(&asar)
-    else {
+    let Some(version) = crate::core::asar::read_asar_package_version(&asar) else {
         return false;
     };
     let mut parts = version.split('.');
@@ -2229,7 +2228,9 @@ mod tests {
 
     #[test]
     fn app_plan_fixture_patch_and_exact_restore() {
-        let Some(root) = std::env::var_os("AG_APP_FIXTURE") else { return };
+        let Some(root) = std::env::var_os("AG_APP_FIXTURE") else {
+            return;
+        };
         let source = PathBuf::from(root).join("resources");
         let temp = tempfile::tempdir().unwrap();
         let resources = temp.path().join("resources");
@@ -2238,7 +2239,11 @@ mod tests {
         fs::copy(source.join("app.asar"), resources.join("app.asar")).unwrap();
         let path = bin.join("language_server.exe");
         fs::copy(source.join("bin/language_server.exe"), &path).unwrap();
-        let target = FoundTarget { path: path.clone(), kind: TargetKind::LanguageServer, name: "App".into() };
+        let target = FoundTarget {
+            path: path.clone(),
+            kind: TargetKind::LanguageServer,
+            name: "App".into(),
+        };
         assert!(uses_app_plan_profile(&target));
         let original = fs::read(&path).unwrap();
         assert_eq!(check_target_state(&target), BinaryState::Stock);
