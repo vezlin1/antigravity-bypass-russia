@@ -63,7 +63,8 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             binary_name: antigravity-bypass-russia.exe
-          - os: macos-latest
+          # macos-latest ARM64: hosted-runner acquisition failures (community #211885).
+          - os: macos-15
             target: aarch64-apple-darwin
             binary_name: antigravity-bypass-russia
           - os: macos-15-intel
@@ -150,6 +151,7 @@ jobs:
         run: |
           mkdir -p dist/release
           cp dist/raw/antigravity-bypass-russia.exe dist/release/antigravity-bypass-windows.exe
+          python -c 'import zipfile; z = zipfile.ZipFile("dist/release/browser-extension.zip", "w"); [z.write("packages/browser-extension/" + f, "browser-extension/" + f) for f in ["manifest.json", "popup.html", "popup.js", "worker.js"]]; [z.write("packages/browser-extension-firefox/" + f, "browser-extension-firefox/" + f) for f in ["manifest.json", "popup.html", "popup.js", "worker.js"]]; z.close()'
 
       - name: Prepare Linux files and packages
         run: |

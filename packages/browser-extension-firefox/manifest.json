@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "Antigravity Bypass Web (Firefox)",
+  "version": "1.1.0",
+  "description": "Открывает Gemini и AI Studio через локальный шлюз Antigravity Bypass Russia. Остальные сайты не затрагиваются.",
+  "permissions": ["proxy", "alarms", "storage"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "background": { "scripts": ["worker.js"] },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "ab-web@antigravity-bypass-russia",
+      "strict_min_version": "115.0"
+    }
+  },
+  "action": { "default_popup": "popup.html", "default_title": "AB Web" }
+}

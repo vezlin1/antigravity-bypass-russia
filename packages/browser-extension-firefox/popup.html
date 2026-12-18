@@ -1,0 +1,25 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><style>
+  body { font-family: system-ui, sans-serif; min-width: 240px; padding: 12px; font-size: 13px; }
+  .row { display: flex; align-items: center; gap: 8px; }
+  .dot { width: 12px; height: 12px; border-radius: 50%; flex: none; }
+  .dot.ok { background: #1a7f37; }        /* зелёная: шлюз и маршрут работают */
+  .dot.down { background: #cf222e; }      /* красная: шлюз недоступен */
+  .dot.off { background: #9da7b3; }       /* серая: выключено вручную */
+  #st { font-weight: 600; }
+  button { margin-top: 10px; width: 100%; padding: 6px; font-size: 13px; cursor: pointer;
+           border: 1px solid #d0d7de; border-radius: 6px; background: #f6f8fa; }
+  p { margin: 6px 0 0; color: #59636e; font-size: 12px; }
+</style></head>
+<body>
+  <div class="row">
+    <span id="dot" class="dot off"></span>
+    <span id="st">Проверяем…</span>
+  </div>
+  <p id="note">Маршрут идёт только на Gemini и AI Studio, остальные сайты — напрямую.</p>
+  <p id="ver" style="font-size:11px;color:#9da7b3"></p>
+  <button id="toggle">Выключить</button>
+  <script src="popup.js"></script>
+</body>
+</html>
