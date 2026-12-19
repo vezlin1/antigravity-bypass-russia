@@ -269,6 +269,16 @@ pub fn ensure_admin() {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn command_as_initiator(program: &std::path::Path) -> Option<Command> {
+    let uid = super::user_context::initiating_uid().ok()?;
+    let mut command = Command::new(resolve_trusted_elevator(LINUX_SUDO_PATHS)?);
+    command
+        .args(["-H", "-u", &format!("#{uid}"), "--"])
+        .arg(program);
+    Some(command)
+}
+
 #[cfg(any(all(unix, not(target_os = "macos")), test))]
 const LINUX_SUDO_PATHS: &[&str] = &["/usr/bin/sudo", "/bin/sudo"];
 

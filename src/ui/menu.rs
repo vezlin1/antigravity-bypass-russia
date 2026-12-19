@@ -3054,16 +3054,21 @@ mod diagnostics_ui_tests {
 }
 
 pub fn run_app() {
-    crate::update_check::start_background_check();
+    let mut pending = crate::update_check::start_background_check();
     loop {
         clear_screen();
         banner();
         print_dashboard();
-        if let Some(update) = crate::update_check::available_update() {
+        let update = crate::update_check::available_update();
+        #[cfg(target_os = "linux")]
+        let updater = super::update::command();
+        #[cfg(not(target_os = "linux"))]
+        let updater: Option<std::process::Command> = None;
+        if let Some(update) = update.as_ref().filter(|_| updater.is_none()) {
             println!(
                 "  {} {}\n",
                 mark(Tone::Warn),
-                paint(Tone::Warn, &crate::update_check::format_notice(&update))
+                paint(Tone::Warn, &crate::update_check::format_notice(update))
             );
         }
 
@@ -3074,11 +3079,42 @@ pub fn run_app() {
         style::menu_item("5", "Проверить подключение (Auto-Doctor)", Tone::Accent);
         style::menu_item("6", "Отключить обход", Tone::Error);
         style::menu_item("7", "Сохранить диагностику", Tone::Plain);
+        #[cfg(target_os = "linux")]
+        let waiting_for_update = updater.is_some() && update.is_none();
+        let action = update.zip(updater);
+        if let Some((info, _)) = &action {
+            style::menu_item(
+                "8",
+                &format!("Обновить до v{}", info.latest_version),
+                Tone::Ok,
+            );
+        }
         println!();
         style::menu_item("0", "Выход", Tone::Plain);
         println!();
 
-        match prompt("  Выберите действие [0-7]: ").as_str() {
+        let last = if action.is_some() { "8" } else { "7" };
+        print!("  Выберите действие [0-{last}]: ");
+        if let Some(_check) = pending.take() {
+            #[cfg(target_os = "linux")]
+            if waiting_for_update && super::update::redraw_if_ready(&_check) {
+                continue;
+            }
+        }
+        let choice = prompt("");
+        if let ("8", Some((_, mut command))) = (choice.as_str(), action) {
+            match command.status() {
+                Ok(status) if status.success() => {
+                    println!("  Запустите ag-bypass снова, чтобы открыть новую версию.");
+                    break;
+                }
+                Ok(_) => eprintln!("  Обновление не выполнено."),
+                Err(error) => eprintln!("  Не удалось запустить ag-update: {error}"),
+            }
+            pause();
+            continue;
+        }
+        match choice.as_str() {
             "1" => {
                 handle_unlock_all();
             }

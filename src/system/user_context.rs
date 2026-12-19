@@ -111,6 +111,10 @@ pub fn args() -> std::vec::IntoIter<String> {
 
 #[cfg(unix)]
 pub use unix::{elevation_arguments, home};
+#[cfg(target_os = "linux")]
+pub(crate) fn initiating_uid() -> Result<u32, String> {
+    unix::origin_uid(None)
+}
 #[cfg(windows)]
 pub use windows::{elevation_arguments, environment_key, profile_sid, user_registry_key};
 
@@ -651,7 +655,7 @@ mod unix {
         }
     }
 
-    fn origin_uid(handed: Option<&str>) -> Result<u32, String> {
+    pub(super) fn origin_uid(handed: Option<&str>) -> Result<u32, String> {
         let real = unsafe { libc::getuid() };
         let elevated = unsafe { libc::geteuid() } == 0;
         let sudo = std::env::var("SUDO_UID").ok();

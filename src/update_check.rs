@@ -318,12 +318,12 @@ pub fn cached_update_info() -> Option<UpdateInfo> {
 
 /// Starts at most one non-blocking background update check per process.
 /// Never blocks startup and never fails offline.
-pub fn start_background_check() {
+pub fn start_background_check() -> Option<std::thread::JoinHandle<()>> {
     if !is_check_enabled() {
-        return;
+        return None;
     }
     if STARTED.set(()).is_err() {
-        return;
+        return None;
     }
     let path = cache_path();
     let now = now_unix_secs();
@@ -335,10 +335,10 @@ pub fn start_background_check() {
                     *guard = Some(info);
                 }
             }
-            return;
+            return None;
         }
     }
-    let _ = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("abr-update-check".into())
         .spawn(move || {
             let Some(latest) = fetch_latest_version_from(RELEASES_LATEST_URL, CHECK_TIMEOUT) else {
@@ -353,7 +353,8 @@ pub fn start_background_check() {
             if let Ok(mut guard) = CACHED_RESULT.lock() {
                 *guard = Some(info);
             }
-        });
+        })
+        .ok()
 }
 
 /// Returns `Some(UpdateInfo)` only when a newer release is known to be available.
