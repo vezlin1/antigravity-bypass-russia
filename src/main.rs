@@ -67,6 +67,15 @@ fn main() {
         }
         return;
     }
+    if command == "--web-gateway" {
+        // Standalone: only the loopback CONNECT gateway, no DNS service,
+        // no admin rights, nothing written to the system.
+        if let Err(e) = net::web_gateway::serve() {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if command == system::FORWARDER_FLAG {
         net::detach_console();
         if let Err(e) = net::run_dns_relay() {

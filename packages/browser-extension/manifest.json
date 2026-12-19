@@ -1,0 +1,9 @@
+{
+  "manifest_version": 3,
+  "name": "Antigravity Bypass Web",
+  "version": "1.1.0",
+  "description": "Открывает Gemini и AI Studio через локальный шлюз Antigravity Bypass Russia. Остальные сайты не затрагиваются.",
+  "permissions": ["proxy", "alarms", "storage"],
+  "background": { "service_worker": "worker.js" },
+  "action": { "default_popup": "popup.html", "default_title": "Antigravity Bypass Web" }
+}
