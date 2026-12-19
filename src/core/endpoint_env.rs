@@ -487,10 +487,21 @@ mod loopback_guard_tests {
         assert!(!is_dead_loopback_endpoint(&live_url));
         assert!(!managed_endpoint(&live_url));
 
-        // Drop the listener so the port stops accepting connections.
-        drop(listener);
-        assert!(is_dead_loopback_endpoint(&live_url));
-        assert!(managed_endpoint(&live_url));
+        // A bound socket that does not listen reserves the port while refusing
+        // connections, so another parallel test cannot acquire it.
+        let closed = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .unwrap();
+        closed
+            .bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
+            .unwrap();
+        let closed_port = closed.local_addr().unwrap().as_socket().unwrap().port();
+        let closed_url = format!("http://127.0.0.1:{closed_port}");
+        assert!(is_dead_loopback_endpoint(&closed_url));
+        assert!(managed_endpoint(&closed_url));
 
         // Non-loopback custom endpoints are never treated as dead loopback URLs.
         assert!(!is_dead_loopback_endpoint("https://custom.example"));

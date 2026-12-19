@@ -1,6 +1,6 @@
 [package]
 name = "antigravity-bypass-russia"
-version = "3.2.1"
+version = "3.2.2"
 edition = "2021"
 rust-version = "1.89"
 authors = ["Antigravity Contributors"]
@@ -32,6 +32,7 @@ libc = "0.2"
 [dev-dependencies]
 rcgen = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+socket2 = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 socket2 = "0.6"
