@@ -325,6 +325,27 @@ fn contains_token(haystack: &str, needle: &str) -> bool {
     false
 }
 
+// The CLI can successfully fetch the plan list while refusing the only visible
+// plan. A hidden personal plan or a visible business option is inconclusive.
+fn cli_plan_region_refusal(message: &str) -> bool {
+    if !message.starts_with("plans ") {
+        return false;
+    }
+    let Some((_, plans)) = message.split_once("; personal ") else {
+        return false;
+    };
+    let Some((personal, business)) = plans.split_once("), business ") else {
+        return false;
+    };
+    personal.contains("refusal=\"your current account is not eligible for antigravity")
+        && personal.contains("not currently available in your location")
+        && personal.ends_with("shown=true")
+        && business
+            .split(';')
+            .next()
+            .is_some_and(|s| s.ends_with("shown=false)"))
+}
+
 fn mentions_antigravity_or_cloudcode(message: &str) -> bool {
     message.contains("antigravity")
         || message.contains("cloudcode")
@@ -426,7 +447,7 @@ fn event_within(
 
     let state = if dead_local_proxy {
         State::DeadLocalProxy
-    } else if rpc && error && is_region_text {
+    } else if (rpc && error && is_region_text) || cli_plan_region_refusal(&message) {
         State::RegionBlocked
     } else if rpc && error && is_ineligible_text {
         State::AccountIneligible
@@ -701,6 +722,27 @@ mod tests {
             parse(&format!("{header} Account ineligible: Your current account is not eligible for Antigravity.")),
             Some(State::AccountIneligible)
         );
+    }
+
+    #[test]
+    fn cli_plans_session_requires_an_explicit_personal_location_refusal() {
+        let parse = |s: &str| event(s, now(), time::UtcOffset::UTC).map(|e| e.state);
+        let line = concat!(
+            "I0926 11:59:00.123456 123 plans.go:360] Plans for a new session: status OK; ",
+            "personal plan PLAN_SOURCE_STATUS_OK (err=<nil>, refusal=\"Your current account ",
+            "is not eligible for Antigravity, because it is not currently available in your ",
+            "location.\", shown=true), business plan PLAN_SOURCE_STATUS_OK (err=<nil>, shown=false)"
+        );
+        assert_eq!(parse(line), Some(State::RegionBlocked));
+        for other in [
+            line.replace("shown=false", "shown=true"),
+            line.replace("shown=true", "shown=false"),
+            line.replace("refusal=", "description="),
+            line.replace("Plans for", "received prompt: Plans for"),
+            line.replace("not currently available in your location", "unavailable"),
+        ] {
+            assert_eq!(parse(&other), None);
+        }
     }
 
     #[test]
