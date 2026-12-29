@@ -1754,8 +1754,8 @@ fn model_explanation(state: crate::model_status::State) -> Option<&'static str> 
              Проверьте системный прокси, переменные HTTP_PROXY/HTTPS_PROXY и jetski.cloudCodeUrl в settings.json.",
         ),
         State::RegionBlocked => Some(
-            "Google API вернул региональный отказ (HTTP 400). Проверьте, что выше нет утечки на прямой IP Google, \
-             отключите VPN или повторите пункт 1 для смены релея.",
+            "В журнале зафиксирован отказ по региону. Проверьте состояние нужного клиента и сетевого подключения. \
+             Приложение и CLI (agy) обновляются независимо.",
         ),
         _ => None,
     }

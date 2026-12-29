@@ -987,8 +987,8 @@ pub fn analyze(report: &Value) -> DoctorReport {
             };
             (
                 Severity::Critical,
-                "Региональный отказ Google API (HTTP 400 FAILED_PRECONDITION)".to_owned(),
-                format!("Google отклонил запрос по геолокации выходного узла.{relay_note}"),
+                "Отказ в доступе по региону".to_owned(),
+                format!("Клиент сообщил, что сервис недоступен в текущем регионе.{relay_note}"),
             )
         } else {
             (
@@ -999,7 +999,9 @@ pub fn analyze(report: &Value) -> DoctorReport {
                 ),
             )
         };
-        let action_hint_ru = if rotate_fix.is_some() {
+        let action_hint_ru = if has_actual_refusal && !bypass_active {
+            "Выполните status и проверьте состояние нужного клиента. Приложение и CLI (agy) обновляются независимо. Проверьте также, включена ли фоновая служба."
+        } else if rotate_fix.is_some() {
             "Попробуйте переключить активный релей (Auto-Doctor --fix) или отключите VPN и повторите пункт [1]."
         } else {
             "Обновите службу или повторите пункт [1] для смены релея (при наличии VPN временно отключите его)."
@@ -2172,6 +2174,25 @@ mod tests {
             .unwrap();
         assert_eq!(f.zone, Zone::UserEnvironment);
         assert!(f.title_ru.contains("111.88.96.50"));
+    }
+
+    #[test]
+    fn region_refusal_without_active_relay_does_not_assume_http_status_or_suggest_rotation() {
+        let mut raw = healthy_baseline();
+        raw["hosts"]["owned_entries"] = json!([]);
+        raw["checks"]["service"] = json!({"status": "not_installed"});
+        raw["checks"]["system_network"]["effective_dns"] = json!([]);
+        raw["checks"]["model_observation"]["state"] = json!("region_blocked");
+
+        let report = analyze(&raw);
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.id == "geo_blocked_relay_or_region_refusal")
+            .unwrap();
+        assert!(!finding.title_ru.contains("400"));
+        assert!(finding.action_hint_ru.contains("status"));
+        assert!(finding.fix.is_none());
     }
 
     #[test]

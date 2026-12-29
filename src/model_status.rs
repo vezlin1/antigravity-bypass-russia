@@ -379,6 +379,8 @@ fn event_within(
         || message.contains("loadcodeassist")
         || message.contains("getuserinfo")
         || message.contains("eligibility")
+        // CLI 1.6.5 logs the OAuth result without a preceding RPC name.
+        || message.starts_with("account ineligible: your current account is not eligible for antigravity")
         || message.contains("oauth2.googleapis.com")
         || message.contains("proxyconnect")
         || message.contains("bad gateway")
@@ -405,6 +407,7 @@ fn event_within(
     let dead_local_proxy =
         loopback && ((message.contains("proxyconnect") && (refused || error)) || (rpc && refused));
     let is_region_text = message.contains("not available in your location")
+        || message.contains("not currently available in your location")
         || message.contains("not available in your region")
         || message.contains("unsupported location")
         || message.contains("user location is not supported")
@@ -672,6 +675,34 @@ mod tests {
             assert_eq!(parse(s), None, "{s}");
         }
     }
+
+    #[test]
+    fn cli_oauth_location_refusal_is_distinct_from_account_ineligibility() {
+        let parse = |s: &str| event(s, now(), time::UtcOffset::UTC).map(|e| e.state);
+        let reason = "Your current account is not eligible for Antigravity, because it is not currently available in your location.";
+        let header = "W0926 11:59:00.123456   123 server_oauth.go:259]";
+        let refusal = format!("Account ineligible: {reason}");
+        assert_eq!(
+            parse(&format!("{header} {refusal}")),
+            Some(State::RegionBlocked)
+        );
+        assert_eq!(
+            parse(&format!(
+                "2026-09-26T11:59:00Z [error] LoadCodeAssist: {reason}"
+            )),
+            Some(State::RegionBlocked)
+        );
+        assert_eq!(parse(&format!("{header} received prompt: {refusal}")), None);
+        assert_eq!(
+            parse(&format!("{header} unrelated output: {refusal}")),
+            None
+        );
+        assert_eq!(
+            parse(&format!("{header} Account ineligible: Your current account is not eligible for Antigravity.")),
+            Some(State::AccountIneligible)
+        );
+    }
+
     #[test]
     fn rotation_chronology_privacy_and_disabled_config() {
         let dir = tempfile::tempdir().unwrap();
